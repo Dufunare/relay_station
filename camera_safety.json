@@ -1,0 +1,15 @@
+{
+  "observation_enabled": false,
+  "calibration_id": "",
+  "image_width": 640,
+  "image_height": 480,
+  "board_columns": 7,
+  "board_rows": 5,
+  "square_mm": 20,
+  "camera_matrix": [],
+  "distortion": [],
+  "housing_center_camera_mm": [0, 0, 0],
+  "housing_radius_mm": 0,
+  "warning_mm": 30,
+  "automatic_retract_enabled": false
+}

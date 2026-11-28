@@ -133,6 +133,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="relay_core.h" />
+    <ClInclude Include="camera_observation.h" />
     <QtMoc Include="relay_runtime.h" />
     <QtMoc Include="qcustomplot.h" />
   </ItemGroup>
@@ -148,6 +149,7 @@
   <Target Name="CopyRuntimeDependencies" AfterTargets="Build">
     <Copy SourceFiles="@(RuntimeDependency)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" Condition="Exists('%(RuntimeDependency.Identity)')" />
     <Copy SourceFiles="$(MSBuildProjectDirectory)\relay_config.json" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\camera_safety.json" DestinationFolder="$(OutDir)" Condition="!Exists('$(OutDir)camera_safety.json')" />
   </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Condition="Exists('$(QtMsBuild)\qt.targets')">

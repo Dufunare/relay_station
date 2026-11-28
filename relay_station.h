@@ -1,6 +1,8 @@
 #pragma once
 
 #include "relay_runtime.h"
+#include "camera_observation.h"
+#include <QCoreApplication>
 #include "ui_relay_station.h"
 
 #include <QtWidgets/QMainWindow>
@@ -125,6 +127,8 @@ signals:
 protected:
     void run() override
     {
+        const auto observationConfig=camera_observation::loadConfig(
+            QCoreApplication::applicationDirPath()+"/camera_safety.json");
         qint64 previousProcessedNs = 0;
         double smoothedFps = 0.0;
         while (m_running) {
@@ -141,6 +145,11 @@ protected:
 
             try {
                 cv::Mat annotated = input.image.clone();
+                auto observation=camera_observation::observe(observationConfig,input.image);
+                const auto observationNow=relay::steadyNowNs();
+                if(observationNow-input.captureSteadyNs>200000000LL) {
+                    observation={};observation.reason="frame_too_old";
+                }
                 cv::Mat gray;
                 cv::cvtColor(input.image, gray, cv::COLOR_BGR2GRAY);
 
@@ -240,6 +249,16 @@ protected:
                 cv::drawMarker(annotated, center, cv::Scalar(0, 255, 255),
                                cv::MARKER_CROSS, 20, 1, cv::LINE_AA);
 
+                const std::string observationText=observation.valid
+                    ? cv::format("OBS ONLY: camera-plane gap %.1f mm (RMS %.2f px)",observation.gapMm,observation.reprojectionPx)
+                    : "OBS ONLY: distance UNKNOWN - "+observation.reason.toStdString();
+                const int bannerY=std::max(0,annotated.rows-54);
+                cv::rectangle(annotated,{0,bannerY,annotated.cols,annotated.rows-bannerY},
+                    cv::Scalar(20,20,20),cv::FILLED);
+                cv::putText(annotated,observationText,{8,bannerY+19},cv::FONT_HERSHEY_SIMPLEX,0.43,{255,255,255},1,cv::LINE_AA);
+                cv::putText(annotated,"Warning threshold is set in Touch UI; marked surface only",
+                    {8,bannerY+41},cv::FONT_HERSHEY_SIMPLEX,0.42,{100,210,255},1,cv::LINE_AA);
+
                 std::vector<uchar> buffer;
                 bool encoded = false;
                 // Preserve the legacy one-JPEG-per-datagram protocol. If overlays
@@ -263,6 +282,9 @@ protected:
                 relay::EncodedCameraFrame output;
                 output.bytes = QByteArray(reinterpret_cast<const char*>(buffer.data()),
                                           static_cast<qsizetype>(buffer.size()));
+                output.observation=observation.json();
+                output.observation.insert("frame_seq",QString::number(input.frameSeq));
+                output.observation.insert("calibration_id",observationConfig.calibrationId);
                 output.metadata.frameSeq = input.frameSeq;
                 output.metadata.captureSteadyNs = input.captureSteadyNs;
                 output.metadata.encodedSteadyNs = encodedNs;

@@ -650,6 +650,7 @@ void RelayStation::ensureVideoThread()
             return;
         }
         relay::EncodedCameraFrame outgoing = *frame;
+        m_streamDiagnostics.cameraObservation=outgoing.observation;
         outgoing.metadata.sendSteadyNs = relay::steadyNowNs();
         const qint64 sent = m_udpCommandSocket->writeDatagram(
             outgoing.bytes, m_videoTargetIp, m_videoTargetPort);

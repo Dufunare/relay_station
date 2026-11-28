@@ -339,6 +339,7 @@ struct CameraFrameMetadata {
 struct EncodedCameraFrame {
     QByteArray bytes;
     CameraFrameMetadata metadata;
+    QJsonObject observation;
 };
 
 class LatestFrameQueue {
