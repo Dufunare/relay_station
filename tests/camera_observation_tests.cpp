@@ -69,7 +69,35 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);try{
     require(depth.valid&&std::abs(depth.depth-70)<1.5&&depth.support>=5,"nearest supported multi-depth patch");
     require(!depth.json().contains("gap_mm")&&depth.json().contains("depth_mm"),"optical depth mislabeled as clearance");
     require(!motion_depth::estimateTracks(tracks,{640,480},0).valid,"stationary/sideways depth invented");
-    require(!motion_depth::estimateTracks(tracks,{640,480},-12).valid,"wrong motion sign accepted");
+    const auto wrongDirection=motion_depth::estimateMotion(tracks,{640,480},-12,0);
+    require(!wrongDirection.valid&&wrongDirection.reason=="motion_direction_mismatch","wrong sign not diagnosed");
+    // Realistic small tangential flow errors: fit must not require exact
+    // subpixel convergence to one point.
+    tracks.clear();appendPatch(90,90,100,12);appendPatch(380,300,240,12);
+    for(size_t i=0;i<tracks.size();++i){
+        const auto r=tracks[i].a-focus;
+        const double n=motion_depth::length(r);
+        const double error=(i%2?1.0:-1.0);
+        tracks[i].b+=cv::Point2d(-r.y/n,r.x/n)*error;
+    }
+    depth=motion_depth::estimateMotion(tracks,{640,480},12,0);
+    require(depth.valid&&std::abs(depth.depth-100)<12,"bounded noisy flow rejected");
+    // A compact textured patch can have poorly conditioned global
+    // epipolar lines but a strongly observable local scale.
+    std::vector<Track> patch;
+    for(int y=0;y<5;++y)for(int x=0;x<5;++x){
+        const cv::Point2d a(80+x*14,80+y*14);
+        patch.push_back({a,a+(a-focus)*0.15});
+    }
+    auto local=motion_depth::estimateLocalScale(patch,{640,480},12,0);
+    require(local.valid&&std::abs(local.depth-80)<2&&local.fitMethod=="local_scale",
+            "local scale failed without a globally distributed epipole");
+    require(!motion_depth::estimateLocalScale(patch,{640,480},-12,0).valid,"local sign bypass");
+    require(!motion_depth::estimateLocalScale(patch,{640,480},12,10).valid,"local lateral bypass");
+    for(auto& t:patch)t.b=t.a+cv::Point2d(20,4);
+    require(!motion_depth::estimateLocalScale(patch,{640,480},12,0).valid,"image shift invented depth");
+    for(auto& t:patch)t.b=t.a;
+    require(!motion_depth::estimateMotion(patch,{640,480},12,0).valid,"stationary image invented depth");
     tracks.clear();appendPatch(90,90,100,-12);appendPatch(380,300,250,-12);
     depth=motion_depth::estimateTracks(tracks,{640,480},-12);
     require(depth.valid&&std::abs(depth.depth-100)<1.5,"retreat sign/scale");

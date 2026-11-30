@@ -9,6 +9,7 @@
 #include <opencv2/opencv.hpp>
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <deque>
 #include <limits>
 #include <optional>
@@ -174,7 +175,9 @@ struct Result {
     bool valid=false;
     QString reason="waiting_for_motion";
     double depth=0,axial=0,lateral=0,timingMm=0;
-    int tracks=0,inliers=0,support=0;
+    int tracks=0,inliers=0,support=0,referenceAttempts=0;
+    double residualPx=0;
+    QString fitMethod="none";
     qint64 spanMs=0;
     cv::Point2d focus{};
     std::vector<cv::Point2d> supportedPoints;
@@ -183,6 +186,8 @@ struct Result {
             {"distance_kind","optical_axis_depth"},{"observation_only",true},
             {"automatic_retract_enabled",false},{"tracked_points",tracks},
             {"flow_inliers",inliers},{"support_points",support},
+            {"fit_method",fitMethod},{"fit_residual_px",residualPx},
+            {"reference_attempts",referenceAttempts},
             {"axial_baseline_mm",axial},{"lateral_baseline_mm",lateral},
             {"timing_uncertainty_heuristic_mm",timingMm},{"reference_span_ms",double(spanMs)}};
         if(valid)o["depth_mm"]=depth; // deliberately NOT gap_mm
@@ -218,13 +223,23 @@ inline Result estimateTracks(const std::vector<Track>& input,cv::Size size,doubl
             f.x>=-0.5*size.width&&f.x<=1.5*size.width&&
             f.y>=-0.5*size.height&&f.y<=1.5*size.height;
     };
-    const auto matches=[&](const Line& l,const cv::Point2d& f) {
+    const auto residual=[](const Line& l,const cv::Point2d& f) {
         const auto r=l.t.a-f;const double radius=length(r);
-        return radius>=28 && sign*l.direction.dot(r)>0 &&
-            std::abs(cross(l.t.b-l.t.a,r))/radius<=0.85;
+        return radius>0?std::abs(cross(l.t.b-l.t.a,r))/radius:
+            std::numeric_limits<double>::infinity();
+    };
+    const auto matches=[&](const Line& l,const cv::Point2d& f,double directionSign) {
+        const auto r=l.t.a-f;const double radius=length(r);
+        // Subpixel LK is not an exact pinhole flow. Allow bounded pixel
+        // residual for small distortion, blur and small residual rotation.
+        // Keep sign, radial strength and spatial conditioning separate.
+        const double tolerance=1.25+std::min(1.0,0.025*l.magnitude);
+        return radius>=28 && directionSign*l.direction.dot(r)>0 &&
+            residual(l,f)<=tolerance;
     };
     cv::Point2d best;
-    int bestCount=0;double bestError=std::numeric_limits<double>::infinity();
+    int bestCount=0,oppositeCount=0;
+    double bestError=std::numeric_limits<double>::infinity();
     cv::RNG rng(20261130);
     for(int i=0;i<480;++i) {
         const auto& a=lines[rng.uniform(0,int(lines.size()))];
@@ -233,39 +248,59 @@ inline Result estimateTracks(const std::vector<Track>& input,cv::Size size,doubl
         if(std::abs(det)<0.22)continue;
         const auto f=a.t.a+a.direction*(cross(b.t.a-a.t.a,b.direction)/det);
         if(!plausible(f))continue;
-        int n=0;double err=0;
-        for(const auto& l:lines)if(matches(l,f)){
-            ++n;err+=std::abs(cross(l.t.b-l.t.a,l.t.a-f))/length(l.t.a-f);
+        int n=0,opposite=0;double err=0;
+        for(const auto& l:lines){
+            if(matches(l,f,sign)){++n;err+=residual(l,f);}
+            else if(matches(l,f,-sign))++opposite;
         }
+        oppositeCount=std::max(oppositeCount,opposite);
         if(n>bestCount||(n==bestCount&&err<bestError)){
             best=f;bestCount=n;bestError=err;
         }
     }
-    if(bestCount<12||bestCount*100<int(lines.size())*65){out.reason="inconsistent_flow";return out;}
-    // Weighted intersection refinement. Reject poorly constrained epipoles.
-    double xx=0,xy=0,yy=0,bx=0,by=0;
-    for(const auto& l:lines)if(matches(l,best)) {
-        const auto n=l.normal;const double w=l.magnitude*l.magnitude;
-        const double v=n.dot(l.t.a);
-        xx+=w*n.x*n.x;xy+=w*n.x*n.y;yy+=w*n.y*n.y;
-        bx+=w*n.x*v;by+=w*n.y*v;
+    out.inliers=bestCount;
+    if(bestCount>0)out.residualPx=bestError/bestCount;
+    if(oppositeCount>=12&&oppositeCount*100>=int(lines.size())*65 &&
+       oppositeCount>bestCount*1.25){
+        out.reason="motion_direction_mismatch";return out;
     }
-    const double determinant=xx*yy-xy*xy;
-    if(determinant<=0.025*(xx+yy)*(xx+yy)){out.reason="degenerate_flow";return out;}
-    const cv::Point2d focus{(yy*bx-xy*by)/determinant,(xx*by-xy*bx)/determinant};
-    if(!plausible(focus)){out.reason="unstable_focus";return out;}
+    if(bestCount<12||bestCount*100<int(lines.size())*60){out.reason="inconsistent_flow";return out;}
+    // Refine in pixel-residual space, not just line intersection space.
+    // Normalized weighting prevents close, large-flow points from dominating.
+    cv::Point2d focus=best;
+    for(int pass=0;pass<2;++pass){
+        double xx=0,xy=0,yy=0,bx=0,by=0;
+        for(const auto& l:lines)if(matches(l,focus,sign)){
+            const auto n=l.normal;
+            const double r=length(l.t.a-focus),g=l.magnitude/r;
+            const double w=g*g/std::max(1.0,residual(l,focus));
+            const double v=n.dot(l.t.a);
+            xx+=w*n.x*n.x;xy+=w*n.x*n.y;yy+=w*n.y*n.y;
+            bx+=w*n.x*v;by+=w*n.y*v;
+        }
+        const double determinant=xx*yy-xy*xy;
+        if(determinant<=0.025*(xx+yy)*(xx+yy)){out.reason="degenerate_flow";return out;}
+        focus={(yy*bx-xy*by)/determinant,(xx*by-xy*bx)/determinant};
+        if(!plausible(focus)){out.reason="unstable_focus";return out;}
+    }
     out.focus=focus;
+    out.inliers=0;
+    std::vector<double> acceptedResiduals;
     struct Sample {cv::Point2d pixel;double depth;};
     std::vector<Sample> samples;
-    for(const auto& l:lines)if(matches(l,focus)){
+    for(const auto& l:lines)if(matches(l,focus,sign)){
         ++out.inliers;
         const auto r=l.t.a-focus;
         const double scaleChange=(l.t.b-l.t.a).dot(r)/r.dot(r);
-        if(sign*scaleChange<0.035||std::abs(scaleChange)>1.2||scaleChange<=-0.85)continue;
+        const double error=residual(l,focus);
+        acceptedResiduals.push_back(error);
+        if(sign*scaleChange<0.035||std::abs(scaleChange)>1.2||scaleChange<=-0.85 ||
+           std::abs(scaleChange)*length(r)<std::max(2.0,2.5*error))continue;
         const double z=axial/scaleChange;
         if(std::isfinite(z)&&z>=5&&z<=3000)samples.push_back({l.t.b,z});
     }
-    if(out.inliers<12||out.inliers*100<int(lines.size())*65||samples.size()<8){
+    out.residualPx=median(acceptedResiduals);
+    if(out.inliers<12||out.inliers*100<int(lines.size())*60||samples.size()<8){
         out.reason="weak_depth_support";return out;
     }
     // A single close point is not an obstacle estimate. Find a spatially
@@ -290,6 +325,93 @@ inline Result estimateTracks(const std::vector<Track>& input,cv::Size size,doubl
     }
     if(!std::isfinite(nearest)){out.reason="no_supported_depth_patch";return out;}
     out.depth=nearest;out.valid=true;out.reason="tracked_surface_only";
+    out.fitMethod="epipole";
+    return out;
+}
+
+// Complementary local model for mostly axial motion. A small patch at
+// approximately common depth obeys p2 = s R p1 + t, s-1 = axial/Z2.
+// Pairwise distances cancel the image translation and do not require
+// a globally well-conditioned epipole. Small fitted roll is allowed only
+// within the independent robot-pose rotation gate. This is still a sparse,
+// static-scene approximation, not general depth or clearance measurement.
+inline Result estimateLocalScale(const std::vector<Track>& tracks,cv::Size size,
+                                 double axial,double lateral) {
+    Result out;out.axial=axial;out.lateral=lateral;out.tracks=int(tracks.size());
+    out.reason="local_scale_unreliable";
+    if(!std::isfinite(axial)||!std::isfinite(lateral)||std::abs(axial)<4||
+       std::abs(axial)>40||lateral>0.30*std::abs(axial)||tracks.size()<12||
+       size.width<80||size.height<80)return out;
+    const double expected=axial>0?1:-1;
+    // Whole frame plus six overlapping windows. Bounded work and support
+    // checks avoid selecting a single anomalously close feature.
+    std::vector<cv::Rect2d> windows{{0,0,double(size.width),double(size.height)}};
+    for(int y=0;y<2;++y)for(int x=0;x<3;++x)
+        windows.emplace_back(x*size.width*0.25,y*size.height*0.35,
+                             size.width*0.50,size.height*0.65);
+    double nearest=std::numeric_limits<double>::infinity();
+    for(const auto& window:windows){
+        std::vector<cv::Point2f> a,b;
+        for(const auto& t:tracks){
+            if(!std::isfinite(t.a.x)||!std::isfinite(t.a.y)||
+               !std::isfinite(t.b.x)||!std::isfinite(t.b.y)||
+               !window.contains(t.a)||t.b.x<8||t.b.y<8||
+               t.b.x>=size.width-8||t.b.y>=size.height-8)continue;
+            a.emplace_back(float(t.a.x),float(t.a.y));
+            b.emplace_back(float(t.b.x),float(t.b.y));
+        }
+        if(a.size()<12)continue;
+        cv::Mat mask;
+        const cv::Mat A=cv::estimateAffinePartial2D(a,b,mask,cv::RANSAC,2.0,160,0.99,10);
+        if(A.empty()||!cv::checkRange(A)||mask.total()!=a.size())continue;
+        const double u=A.at<double>(0,0),v=A.at<double>(1,0);
+        const double scale=std::hypot(u,v),g=scale-1;
+        const double roll=std::abs(std::atan2(v,u))*180.0/CV_PI;
+        if(roll>0.55||expected*g<0.04||std::abs(g)>1.2||g<=-0.85)continue;
+        const double z=axial/g;
+        if(!std::isfinite(z)||z<5||z>3000)continue;
+        // Reject strong unrelated image translation. For this mostly
+        // axial case a similarity's fixed point should be near the image.
+        const double tx=A.at<double>(0,2),ty=A.at<double>(1,2);
+        const double det=(1-u)*(1-u)+v*v;
+        if(det<1e-6)continue;
+        const cv::Point2d focus{((1-u)*tx-v*ty)/det,(v*tx+(1-u)*ty)/det};
+        if(focus.x<-0.5*size.width||focus.x>1.5*size.width||
+           focus.y<-0.5*size.height||focus.y>1.5*size.height)continue;
+        std::vector<cv::Point2f> support;
+        std::vector<cv::Point2d> outputPoints;
+        double squared=0;
+        for(size_t i=0;i<a.size();++i)if(mask.at<uchar>(int(i))){
+            const cv::Point2d predicted{u*a[i].x-v*a[i].y+tx,v*a[i].x+u*a[i].y+ty};
+            const double error=length(predicted-cv::Point2d(b[i]));
+            if(error>2.0)continue;
+            squared+=error*error;support.push_back(a[i]);outputPoints.emplace_back(b[i]);
+        }
+        if(support.size()<10||support.size()*100<a.size()*75)continue;
+        const auto bounds=cv::boundingRect(support);
+        if(bounds.width<35||bounds.height<35)continue;
+        const double rms=std::sqrt(squared/support.size());
+        const double span=std::min(bounds.width,bounds.height);
+        // Scale must be observable along BOTH image axes, and larger
+        // than fit noise. Reject translation-only/low-texture patches.
+        if(rms>1.5||std::abs(g)*span<3*std::max(0.5,rms))continue;
+        if(z<nearest){
+            nearest=z;out.valid=true;out.reason="tracked_surface_only";
+            out.depth=z;out.support=int(support.size());out.inliers=out.support;
+            out.residualPx=rms;out.fitMethod="local_scale";out.focus=focus;
+            out.supportedPoints=std::move(outputPoints);
+        }
+    }
+    return out;
+}
+
+inline Result estimateMotion(const std::vector<Track>& tracks,cv::Size size,
+                             double axial,double lateral) {
+    auto out=estimateTracks(tracks,size,axial);
+    out.lateral=lateral;
+    if(out.valid||out.reason=="motion_direction_mismatch")return out;
+    const auto local=estimateLocalScale(tracks,size,axial,lateral);
+    if(local.valid)return local;
     return out;
 }
 
@@ -303,7 +425,7 @@ inline std::vector<Track> track(const cv::Mat& a,const cv::Mat& b,
     cv::calcOpticalFlowPyrLK(b,a,forward,back,ok2,err2,{21,21},3,stop);
     std::vector<Track> result;
     for(size_t i=0;i<corners.size();++i)
-        if(ok1[i]&&ok2[i]&&err1[i]<=25&&err2[i]<=25&&cv::norm(back[i]-corners[i])<=0.9)
+        if(ok1[i]&&ok2[i]&&err1[i]<=25&&err2[i]<=25&&cv::norm(back[i]-corners[i])<=1.2)
             result.push_back({cv::Point2d(corners[i]),cv::Point2d(forward[i])});
     return result;
 }
@@ -322,19 +444,37 @@ public:
                 pose->time-refs_.front().pose.time>1800*ms ||
                 pose->generation!=refs_.front().pose.generation ||
                 gray.size()!=refs_.front().gray.size()))refs_.pop_front();
-            const Reference* best=nullptr;
-            Baseline chosen;
-            double score=std::numeric_limits<double>::infinity();
+            struct Candidate {const Reference* ref;Baseline d;double score;};
+            std::vector<Candidate> candidates;
             for(const auto& r:refs_)if(r.corners.size()>=12){
                 const auto d=baseline(r.pose,*pose,config_);
                 if(!d)continue;
                 const double s=std::abs(std::abs(d->axial)-12.0)+d->lateral+2*d->uncertainty;
-                if(s<score){score=s;best=&r;chosen=*d;}
+                candidates.push_back({&r,*d,s});
             }
-            if(best) {
-                out=estimateTracks(track(best->gray,gray,best->corners),gray.size(),chosen.axial);
-                out.lateral=chosen.lateral;out.timingMm=chosen.uncertainty;
-                out.spanMs=(pose->time-best->pose.time)/ms;
+            std::sort(candidates.begin(),candidates.end(),
+                [](const Candidate& a,const Candidate& b){return a.score<b.score;});
+            if(!candidates.empty()){
+                const auto started=std::chrono::steady_clock::now();
+                int attempts=0;
+                // Try at most two different references, only within a soft
+                // CPU budget. No additional robot reads or motion requests.
+                for(const auto& candidate:candidates){
+                    if(attempts>=2|| (attempts>0&&std::chrono::steady_clock::now()-started>
+                        std::chrono::milliseconds(40)))break;
+                    ++attempts;
+                    const auto& d=candidate.d;
+                    auto estimate=estimateMotion(track(candidate.ref->gray,gray,candidate.ref->corners),
+                                                 gray.size(),d.axial,d.lateral);
+                    estimate.timingMm=d.uncertainty;
+                    estimate.spanMs=(pose->time-candidate.ref->pose.time)/ms;
+                    if(attempts==1||estimate.valid||
+                       (out.reason!="motion_direction_mismatch"&&
+                        (estimate.reason=="motion_direction_mismatch"||estimate.inliers>out.inliers)))
+                        out=std::move(estimate);
+                    if(out.valid)break;
+                }
+                out.referenceAttempts=attempts;
             } else if(!refs_.empty()){
                 if(angleDeg(refs_.back().pose,*pose)>0.30)out.reason="rotation_or_axis_motion_required";
                 else out.reason="waiting_for_axial_baseline";

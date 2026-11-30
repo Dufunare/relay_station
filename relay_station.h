@@ -261,14 +261,17 @@ protected:
                                cv::MARKER_CROSS, 20, 1, cv::LINE_AA);
 
                 const std::string observationText=observation.valid
-                    ? cv::format("OBS: axial depth %.1f mm (%d pts, dZ %.1f mm)",observation.depth,observation.support,observation.axial)
-                    : "OBS ONLY: distance UNKNOWN - "+observation.reason.toStdString();
+                    ? cv::format("OBS: axial depth %.1f mm (%d pts, %s)",observation.depth,observation.support,
+                                 observation.fitMethod.toStdString().c_str())
+                    : "OBS: UNKNOWN - "+observation.reason.toStdString();
                 const int bannerY=std::max(0,annotated.rows-54);
                 cv::rectangle(annotated,{0,bannerY,annotated.cols,annotated.rows-bannerY},
                     cv::Scalar(20,20,20),cv::FILLED);
                 cv::putText(annotated,observationText,{8,bannerY+19},cv::FONT_HERSHEY_SIMPLEX,0.43,{255,255,255},1,cv::LINE_AA);
-                cv::putText(annotated,"Tracked texture only; not housing clearance or collision detection",
-                    {8,bannerY+41},cv::FONT_HERSHEY_SIMPLEX,0.42,{100,210,255},1,cv::LINE_AA);
+                cv::putText(annotated,cv::format("dZ=%+.1f dXY=%.1f mm | flow %d/%d | refs %d | err %.1f px | OBS ONLY",
+                    observation.axial,observation.lateral,observation.inliers,observation.tracks,
+                    observation.referenceAttempts,observation.residualPx),
+                    {8,bannerY+41},cv::FONT_HERSHEY_SIMPLEX,0.38,{100,210,255},1,cv::LINE_AA);
 
                 std::vector<uchar> buffer;
                 bool encoded = false;
