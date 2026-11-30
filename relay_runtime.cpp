@@ -87,6 +87,7 @@ RelayRuntime::RelayRuntime(QObject* parent)
     });
     connect(&m_motionSocket, &QTcpSocket::bytesWritten, this, [this] {
         drainSocket(&m_motionSocket, &m_motionOutput);
+        scheduleServoDispatch();
     });
 
     m_housekeepingTimer.setInterval(100);
@@ -463,17 +464,23 @@ void RelayRuntime::readLegacyClient()
         ++m_diagnostics.legacyCoalescedReads;
     }
     m_diagnostics.legacyFrames += static_cast<quint64>(result.commands.size());
-    for (const LegacyCommand& command : result.commands) {
-        routeLegacyCommand(command, receivedNs);
-    }
     if (result.fatal) {
+        m_pendingServo.reset();
         ++m_diagnostics.legacyParseFailures;
         const ProtocolError error = result.errors.front();
         queueLegacyBytes(QStringLiteral("ERROR|%1|%2;")
                              .arg(error.code, error.detail)
                              .toUtf8());
         if (m_legacyClient) m_legacyClient->disconnectFromHost();
+        return;
     }
+    for (const LegacyCommand& command : result.commands) {
+        if (!m_legacyClient || m_legacyClient->state()!=QAbstractSocket::ConnectedState) break;
+        routeLegacyCommand(command, receivedNs);
+    }
+    // Coalesce a complete receive batch before dispatch. A ResetRobot in
+    // the same batch must cancel the pending goal before any robot write.
+    scheduleServoDispatch();
 }
 
 void RelayRuntime::routeLegacyCommand(const LegacyCommand& command, qint64 receivedNs)
@@ -530,7 +537,7 @@ void RelayRuntime::routeLegacyCommand(const LegacyCommand& command, qint64 recei
             return;
         }
         m_pendingServo = PendingServo{command.command, receivedNs};
-        return; // One replaceable slot; serviceMotionSafety is the only writer.
+        return; // One replaceable slot; dispatch after parsing the receive batch.
     }
     if (name.compare(QStringLiteral("ResetRobot"), Qt::CaseInsensitive) == 0) {
         if (command.targetPort != kDashboardPort) return;
@@ -999,7 +1006,6 @@ void RelayRuntime::tripMotionSafety(const QString& reason)
     // Report the first causal error before aborting robot sockets: their
     // disconnected handlers may themselves enqueue interrupted-query errors.
     queueLegacyBytes("ERROR|motion_safety_stop|" + reason.toUtf8() + ";");
-    emit logMessage(QStringLiteral(">> Motion safety stop: %1; reconnect required.").arg(reason));
     m_motionSocket.abort();
     // A new dashboard TCP stream prevents old queries/replies from preceding
     // or acknowledging this independent stop. Never enqueue stop behind work.
@@ -1007,6 +1013,7 @@ void RelayRuntime::tripMotionSafety(const QString& reason)
     m_dashboardSocket.abort();
     m_dashboardSocket.connectToHost(m_robotIp, m_dashboardPort);
     if (m_legacyClient) m_legacyClient->disconnectFromHost();
+    emit logMessage(QStringLiteral(">> Motion safety stop: %1; reconnect required.").arg(reason));
 }
 
 void RelayRuntime::sendSafetyStop()
@@ -1017,6 +1024,19 @@ void RelayRuntime::sendSafetyStop()
         m_safetyStopSent = true;
         m_safetyStopSentNs = steadyNowNs();
     }
+}
+
+void RelayRuntime::scheduleServoDispatch()
+{
+    if (!m_pendingServo || m_servoDispatchScheduled || m_safetyStopPending) return;
+    m_servoDispatchScheduled = true;
+    // Restore arrival-driven online control without synchronous per-command
+    // writes. The 20 ms timer is a watchdog/fallback, not a send-rate clock.
+    // Queuing also leaves the age check effective after an event-loop stall.
+    QTimer::singleShot(0, this, [this] {
+        m_servoDispatchScheduled = false;
+        if (m_pendingServo) serviceMotionSafety();
+    });
 }
 
 void RelayRuntime::serviceMotionSafety()

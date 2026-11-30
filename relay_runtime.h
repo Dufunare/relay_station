@@ -139,6 +139,7 @@ private:
     void protocolCloseV2(const QString& requestId, const QString& code, const QString& detail);
     void markPortChanged(int port);
     void emitFeedbackErrorLimited(const ProtocolError& error);
+    void scheduleServoDispatch();
     void serviceMotionSafety();
     void tripMotionSafety(const QString& reason);
     void sendSafetyStop();
@@ -148,6 +149,7 @@ private:
     void rejectUnroutedLegacy(const QString& name,const QString& code,const QString& detail);
     struct PendingServo { QByteArray command; qint64 receivedNs; };
     std::optional<PendingServo> m_pendingServo;
+    bool m_servoDispatchScheduled = false;
     QTimer m_motionSafetyTimer;
     qint64 m_lastControlHeartbeatNs = 0;
     qint64 m_motionWriteStartedNs = 0;

@@ -1144,6 +1144,28 @@ int main(int argc, char* argv[])
         require(pumpUntil([&]{return h.motionPeer->bytesAvailable()>0;}),"fresh idle did not permit new target");
         require(h.motionPeer->readAll()=="ServoP(7,8,9,4,5,6)","wrong new target");
     });
+    runner.run("healthy arrival-driven servo dispatch preserves sequential goals", [] {
+        RuntimeHarness h;h.start();QTcpSocket c;
+        c.connectToHost(QHostAddress::LocalHost,h.runtime.legacyServerPort());
+        require(pumpUntil([&]{return c.state()==QTcpSocket::ConnectedState;}),"connect");
+        h.lease(c);
+        int routed=0;double maxRouteMs=0;
+        QObject::connect(&h.runtime,&relay::RelayRuntime::commandRouted,[&](int port,const QByteArray& command,double ms){
+            if(port==relay::kMotionPort && command.startsWith("ServoP(")){
+                ++routed;maxRouteMs=std::max(maxRouteMs,ms);
+            }
+        });
+        for(int i=0;i<10;++i) {
+            h.lease(c);
+            const QByteArray command="ServoP("+QByteArray::number(i+1)+",2,3,4,5,6)";
+            c.write("30003|"+command);
+            require(pumpUntil([&]{return h.motionPeer->bytesAvailable()>=command.size();}),"goal missing");
+            require(h.motionPeer->readAll()==command,"goal reordered or replayed");
+        }
+        require(routed==10,"wrong count of forwarded goals");
+        require(c.state()==QTcpSocket::ConnectedState,"healthy dispatch disconnected");
+        std::cout<<"healthy relay receive-to-route max "<<maxRouteMs<<" ms\n";
+    });
     runner.run("continuous 30ms servo stream with 100ms heartbeat does not safety stop", [] {
         RuntimeHarness h;h.start();QTcpSocket c;
         c.connectToHost(QHostAddress::LocalHost,h.runtime.legacyServerPort());
