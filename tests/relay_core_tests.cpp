@@ -1111,6 +1111,63 @@ int main(int argc, char* argv[])
         require(c.readAll()=="0,{5},RobotMode();","wrong query response");
         require(c.state()==QTcpSocket::ConnectedState,"query lost TCP");
     });
+    runner.run("continuous 30ms servo stream with 100ms heartbeat does not safety stop", [] {
+        RuntimeHarness h;h.start();QTcpSocket c;
+        c.connectToHost(QHostAddress::LocalHost,h.runtime.legacyServerPort());
+        require(pumpUntil([&]{return c.state()==QTcpSocket::ConnectedState;}),"connect");
+        h.lease(c);
+        auto active=validFeedbackFrame();putU64(&active,24,7);
+        QTimer heartbeat,feedback,goals;
+        QObject::connect(&heartbeat,&QTimer::timeout,[&]{c.write("29999|RelayHeartbeat()");});
+        QObject::connect(&feedback,&QTimer::timeout,[&]{h.feedbackPeer->write(active);});
+        int sent=0,received=0;
+        QObject::connect(&goals,&QTimer::timeout,[&]{
+            c.write("30003|ServoP("+QByteArray::number(++sent)+",2,3,4,5,6)");
+        });
+        QObject::connect(h.motionPeer.data(),&QTcpSocket::readyRead,[&]{
+            received+=h.motionPeer->readAll().count("ServoP(");
+        });
+        heartbeat.start(100);feedback.start(20);goals.start(30);
+        QElapsedTimer elapsed;elapsed.start();
+        require(pumpUntil([&]{return elapsed.elapsed()>2500;},3500),"stream duration");
+        require(sent>=40 && received>=30,"healthy stream stalled");
+        require(c.state()==QTcpSocket::ConnectedState && !h.dashboardServer.hasPendingConnections(),
+                "healthy stream triggered a safety stop");
+        require(h.dashboardPeer->bytesAvailable()==0,"unexpected ResetRobot or heartbeat forwarding");
+    });
+    runner.run("acknowledged stationary disabled or alarm state permits manual recovery but no motion", [] {
+        for (const bool alarm : {false,true}) {
+            RuntimeHarness h;h.start();QTcpSocket c;
+            c.connectToHost(QHostAddress::LocalHost,h.runtime.legacyServerPort());
+            require(pumpUntil([&]{return c.state()==QTcpSocket::ConnectedState;}),"connect");
+            h.lease(c);
+            c.write("29999|ResetRobot()");
+            require(pumpUntil([&]{return h.dashboardPeer->bytesAvailable()>0;}),"stop missing");
+            require(h.dashboardPeer->readAll()=="ResetRobot()","wrong stop");
+            // Match the successful response even if the controller pads fields.
+            h.dashboardPeer->write("0, {}, ResetRobot();");
+            require(pumpUntil([&]{return c.bytesAvailable()>0;}),"stop ACK missing");
+            c.readAll();
+            auto idle=validFeedbackFrame();
+            putU64(&idle,24,alarm?9:4);
+            idle[1026]=alarm?1:0;idle[1029]=alarm?1:0;
+            idle[1028]=0;idle[1014]=0;
+            putArray(&idle,480,std::array<double,6>{});
+            putArray(&idle,672,std::array<double,6>{});
+            h.feedbackPeer->write(idle);
+            QElapsedTimer settle;settle.start();
+            require(pumpUntil([&]{return settle.elapsed()>80;}),"settle");
+            c.write("29999|RelayHeartbeat()30003|ServoP(1,2,3,4,5,6)");
+            require(pumpUntil([&]{return c.bytesAvailable()>0;}),"missing motion rejection");
+            require(c.readAll().contains("motion_interlocked"),"disabled/alarm motion allowed");
+            require(h.motionPeer->bytesAvailable()==0,"blocked target reached simulator");
+            const QByteArray recovery=alarm?"ClearError()":"EnableRobot()";
+            c.write("29999|"+recovery);
+            require(pumpUntil([&]{return h.dashboardPeer->bytesAvailable()>0;}),"manual recovery trapped by stop pending");
+            require(h.dashboardPeer->readAll()==recovery,"unexpected recovery command");
+            require(c.state()==QTcpSocket::ConnectedState,"recovery lost TCP");
+        }
+    });
     runner.run("camera observation expires without motion or zero-distance substitution", [] {
         RuntimeHarness h;h.start();relay::StreamDiagnostics diagnostics;
         diagnostics.cameraLastCaptureSteadyNs=relay::steadyNowNs()-1000000000LL;

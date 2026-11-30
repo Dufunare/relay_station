@@ -434,6 +434,8 @@ private:
     int m_packetCountFeedback = 0;
     int m_packetCountNetwork = 0;
     QList<double> m_latencyHistory[4];
+    bool m_processPlotUpdatePending = false;
+    QElapsedTimer m_onlineControlLogTimer;
     QList<double> m_networkLatencyHistory;
 
     VideoStreamThread* m_videoThread = nullptr;

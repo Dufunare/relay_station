@@ -3,6 +3,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QNetworkProxy>
+#include <QRegularExpression>
 #include <QUuid>
 
 #include <algorithm>
@@ -19,6 +20,15 @@ int replyControllerCode(const QByteArray& rawReply)
     bool ok = false;
     const int code = codeBytes.toInt(&ok);
     return ok ? code : std::numeric_limits<int>::min();
+}
+
+// A successful stop response must still match the exact command and
+// empty result; insignificant formatting differences are not a failure.
+bool isSuccessfulResetReply(const QByteArray& reply)
+{
+    static const QRegularExpression pattern(
+        QStringLiteral(R"(^\s*0\s*,\s*\{\s*\}\s*,\s*ResetRobot\s*\(\s*\)\s*;\s*$)"));
+    return pattern.match(QString::fromUtf8(reply)).hasMatch();
 }
 
 bool isMotionCommand(const QString& name)
@@ -527,6 +537,7 @@ void RelayRuntime::routeLegacyCommand(const LegacyCommand& command, qint64 recei
         // Abort only a congested transport; unsent application goals are gone.
         if (congested) m_motionSocket.abort();
         ++m_motionStopEpoch;
+        m_lastMotionStopReason = QStringLiteral("operator ResetRobot");
         m_safetyStopPending = true;
         m_safetyStopAck = false;
         m_safetyStopSent = false;
@@ -835,7 +846,7 @@ void RelayRuntime::handleRobotReplies(int targetPort,
     }
     for (const QByteArray& reply : result.replies) {
         if (targetPort == kDashboardPort && m_safetyStopPending && m_safetyStopSent &&
-            reply.trimmed() == "0,{},ResetRobot();") {
+            isSuccessfulResetReply(reply)) {
             m_safetyStopAck = true;
             m_safetyStopAckSeq = m_stateStore.latest().stateSeq;
         }
@@ -940,7 +951,10 @@ QString RelayRuntime::motionLeaseProblem() const
     if(!state.enableStatus)return QStringLiteral("robot disabled");
     if(state.errorStatus)return QStringLiteral("robot error");
     if(state.dragStatus)return QStringLiteral("robot dragging");
+    if(state.jogStatus)return QStringLiteral("robot jogging");
     if(state.pauseCmdFlag)return QStringLiteral("robot paused");
+    if(state.robotMode!=5 && state.robotMode!=7)
+        return QStringLiteral("robot mode=%1 does not permit motion").arg(state.robotMode);
     return {};
 }
 
@@ -948,10 +962,16 @@ QString RelayRuntime::motionBlockReason() const
 {
     if(!m_safetyStopPending)return motionLeaseProblem();
     const auto s=m_stateStore.latest();
+    double maxTcp=0, maxJoint=0;
+    for(double speed:s.tcpSpeedActual) maxTcp=std::max(maxTcp,std::abs(speed));
+    for(double speed:s.qdActual) maxJoint=std::max(maxJoint,std::abs(speed));
     return QStringLiteral("stop pending ACK=%1 seq=%2 postACK=%3 mode=%4 running=%5 queued=%6 drag=%7 jog=%8 error=%9")
         .arg(m_safetyStopAck).arg(s.stateSeq).arg(m_safetyStopAckSeq)
         .arg(s.robotMode).arg(s.runningStatus).arg(s.runQueuedCmd)
-        .arg(s.dragStatus).arg(s.jogStatus).arg(s.errorStatus);
+        .arg(s.dragStatus).arg(s.jogStatus).arg(s.errorStatus)
+        + QStringLiteral(" enabled=%1 paused=%2 age=%3ms maxTCP=%4 maxJoint=%5 cause=%6")
+            .arg(s.enableStatus).arg(s.pauseCmdFlag).arg(stateAgeMs(relayStatusInput()),0,'f',0)
+            .arg(maxTcp,0,'f',3).arg(maxJoint,0,'f',3).arg(m_lastMotionStopReason);
 }
 
 bool RelayRuntime::motionLeaseHealthy() const
@@ -967,6 +987,7 @@ void RelayRuntime::tripMotionSafety(const QString& reason)
     m_motionWriteStartedNs = 0;
     m_lastControlHeartbeatNs = 0;
     ++m_motionStopEpoch;
+    m_lastMotionStopReason = reason;
     m_safetyStopPending = true;
     m_safetyStopSent = false;
     m_safetyStopAck = false;
@@ -996,17 +1017,27 @@ void RelayRuntime::serviceMotionSafety()
     const qint64 now = steadyNowNs();
     if (m_safetyStopPending) {
         const auto state = m_stateStore.latest();
+        // Stop completion is not permission to move. In particular an
+        // acknowledged, stationary disabled/alarm robot must be able to
+        // receive an explicit recovery command. The independent motion
+        // lease still requires enabled/no error and an allowed robot mode.
+        const bool stoppedMode =
+            (state.robotMode == 5 && !state.errorStatus) ||
+            (state.robotMode == 4 && !state.enableStatus && !state.errorStatus) ||
+            (state.robotMode == 9 && state.errorStatus);
         bool idle = state.valid && state.stateSeq > m_safetyStopAckSeq &&
+            state.relayReceiveSteadyNs > 0 && now >= state.relayReceiveSteadyNs &&
             now - state.relayReceiveSteadyNs <= kStateFreshnessNs &&
-            state.robotMode == 5 && !state.runningStatus && !state.runQueuedCmd &&
-            !state.errorStatus && !state.dragStatus && !state.jogStatus;
+            stoppedMode && !state.runningStatus && !state.runQueuedCmd &&
+            !state.dragStatus && !state.jogStatus && !state.pauseCmdFlag;
         for (double speed : state.tcpSpeedActual) idle = idle && std::abs(speed) < 0.1;
         for (double speed : state.qdActual) idle = idle && std::abs(speed) < 0.1;
         if (m_safetyStopAck && idle) {
             m_safetyStopPending = false;
             m_safetyStopSent = false;
             publishRelayStatus();
-            emit logMessage(QStringLiteral(">> Stop acknowledged and fresh physical idle confirmed."));
+            emit logMessage(QStringLiteral(">> Stop acknowledged and fresh physical idle confirmed. Mode=%1; motion lease: %2")
+                .arg(state.robotMode).arg(motionLeaseHealthy()?QStringLiteral("ready"):motionLeaseProblem()));
         } else if (!m_safetyStopAck && m_safetyStopSent &&
                    now - m_safetyStopSentNs > kRobotReplyTimeoutNs) {
             m_safetyStopSent = false;
@@ -1246,6 +1277,7 @@ QJsonObject RelayRuntime::enrichedRelayStatus() const
     status.insert(QStringLiteral("motion_block_reason"),motionProblem);
     status.insert(QStringLiteral("motion_stop_pending"),m_safetyStopPending);
     status.insert(QStringLiteral("motion_stop_epoch"),QString::number(m_motionStopEpoch));
+    status.insert(QStringLiteral("motion_last_stop_reason"),m_lastMotionStopReason);
     status.insert(QStringLiteral("camera_last_frame_age_ms"),
                   m_streamDiagnostics.cameraLastCaptureSteadyNs > 0
                       ? static_cast<double>(std::max<qint64>(0, steadyNowNs() -
