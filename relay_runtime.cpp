@@ -526,9 +526,11 @@ void RelayRuntime::routeLegacyCommand(const LegacyCommand& command, qint64 recei
         // Ordinary clutch release must preserve the feedback-visible channel.
         // Abort only a congested transport; unsent application goals are gone.
         if (congested) m_motionSocket.abort();
+        ++m_motionStopEpoch;
         m_safetyStopPending = true;
         m_safetyStopAck = false;
         m_safetyStopSent = false;
+        publishRelayStatus();
         // Normal operator stop retains the legacy reply ledger below.
     }
     if (motion && (m_pendingServo || m_motionSocket.bytesToWrite() ||
@@ -912,6 +914,10 @@ void RelayRuntime::rejectUnroutedLegacy(const QString& name,const QString& code,
 {
     // Definitely not forwarded. Keep the ERROR prefix for older clients.
     // The paired client may complete only a matching ordinary operation.
+    if(m_motionActive || m_pendingServo) {
+        tripMotionSafety(QStringLiteral("command rejected during motion: %1 (%2)").arg(name,code));
+        return;
+    }
     queueLegacyBytes(QStringLiteral("ERROR|command_rejected|command=%1,reason=%2,%3;")
         .arg(name,code,detail).toUtf8());
     emit logMessage(QStringLiteral(">> Command rejected before routing: %1 (%2) %3")
@@ -960,6 +966,7 @@ void RelayRuntime::tripMotionSafety(const QString& reason)
     m_motionOutput.clear();
     m_motionWriteStartedNs = 0;
     m_lastControlHeartbeatNs = 0;
+    ++m_motionStopEpoch;
     m_safetyStopPending = true;
     m_safetyStopSent = false;
     m_safetyStopAck = false;
@@ -998,6 +1005,7 @@ void RelayRuntime::serviceMotionSafety()
         if (m_safetyStopAck && idle) {
             m_safetyStopPending = false;
             m_safetyStopSent = false;
+            publishRelayStatus();
             emit logMessage(QStringLiteral(">> Stop acknowledged and fresh physical idle confirmed."));
         } else if (!m_safetyStopAck && m_safetyStopSent &&
                    now - m_safetyStopSentNs > kRobotReplyTimeoutNs) {
@@ -1237,6 +1245,7 @@ QJsonObject RelayRuntime::enrichedRelayStatus() const
     status.insert(QStringLiteral("motion_ready"),motionProblem.isEmpty());
     status.insert(QStringLiteral("motion_block_reason"),motionProblem);
     status.insert(QStringLiteral("motion_stop_pending"),m_safetyStopPending);
+    status.insert(QStringLiteral("motion_stop_epoch"),QString::number(m_motionStopEpoch));
     status.insert(QStringLiteral("camera_last_frame_age_ms"),
                   m_streamDiagnostics.cameraLastCaptureSteadyNs > 0
                       ? static_cast<double>(std::max<qint64>(0, steadyNowNs() -
