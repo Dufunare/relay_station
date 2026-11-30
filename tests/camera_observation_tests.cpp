@@ -65,7 +65,7 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);try{
     };
     appendPatch(90,90,70,12);appendPatch(380,300,240,12);
     for(int i=0;i<4;++i)tracks.push_back({{120.0+20*i,320},{140.0+20*i,315}});
-    auto depth=motion_depth::estimateTracks(tracks,{640,480},12);
+    auto depth=motion_depth::estimateMotion(tracks,{640,480},12,0);
     require(depth.valid&&std::abs(depth.depth-70)<1.5&&depth.support>=5,"nearest supported multi-depth patch");
     require(!depth.json().contains("gap_mm")&&depth.json().contains("depth_mm"),"optical depth mislabeled as clearance");
     require(!motion_depth::estimateTracks(tracks,{640,480},0).valid,"stationary/sideways depth invented");
@@ -99,8 +99,17 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);try{
     for(auto& t:patch)t.b=t.a;
     require(!motion_depth::estimateMotion(patch,{640,480},12,0).valid,"stationary image invented depth");
     tracks.clear();appendPatch(90,90,100,-12);appendPatch(380,300,250,-12);
-    depth=motion_depth::estimateTracks(tracks,{640,480},-12);
+    depth=motion_depth::estimateMotion(tracks,{640,480},-12,0);
     require(depth.valid&&std::abs(depth.depth-100)<1.5,"retreat sign/scale");
+    // Independently exercise the global epipole on a well-distributed field.
+    tracks.clear();
+    for(int y=0;y<5;++y)for(int x=0;x<6;++x){
+        const cv::Point2d a(90+80*x,80+75*y);
+        tracks.push_back({a,a+(a-focus)*0.12});
+    }
+    depth=motion_depth::estimateTracks(tracks,{640,480},12);
+    require(depth.valid&&depth.fitMethod=="epipole"&&std::abs(depth.depth-100)<1.5,
+            "well-conditioned global epipole regression");
     motion_depth::Pose a,b;a.time=100*motion_depth::ms;b.time=500*motion_depth::ms;
     a.generation=b.generation=1;a.q=b.q={0,1,0,0}; // tool +Z points down
     b.xyz={0,0,-12};
