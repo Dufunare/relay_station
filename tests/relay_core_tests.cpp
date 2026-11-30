@@ -1083,6 +1083,34 @@ int main(int argc, char* argv[])
         require(c.state()==QTcpSocket::ConnectedState && h.runtime.portConnected(relay::kMotionPort),
                 "ordinary release disconnected a control channel");
     });
+    runner.run("ordinary pre-routing rejection does not disconnect or forward blocked command", [] {
+        RuntimeHarness h;h.start();QTcpSocket c;
+        c.connectToHost(QHostAddress::LocalHost,h.runtime.legacyServerPort());
+        require(pumpUntil([&]{return c.state()==QTcpSocket::ConnectedState;}),"connect");
+        h.lease(c);
+        // Stop is pending until the simulated controller replies AND a
+        // fresh physically idle sample follows. No real robot is involved.
+        c.write("29999|ResetRobot()");
+        require(pumpUntil([&]{return h.dashboardPeer->bytesAvailable()>0;}),"stop missing");
+        require(h.dashboardPeer->readAll()=="ResetRobot()","unexpected forwarded command");
+        c.write("29999|ClearError()");
+        require(pumpUntil([&]{return c.bytesAvailable()>0;}),"rejection missing");
+        const auto reject=c.readAll();
+        require(reject.contains("ERROR|command_rejected|command=ClearError,reason=stop_pending,"),
+                "ordinary refusal not correlated");
+        require(c.state()==QTcpSocket::ConnectedState,"ordinary refusal closed 8888");
+        require(h.dashboardPeer->bytesAvailable()==0,"blocked ClearError forwarded");
+        h.dashboardPeer->write("0,{},ResetRobot();");
+        require(pumpUntil([&]{return c.bytesAvailable()>0;}),"stop ACK missing");
+        require(c.readAll()=="0,{},ResetRobot();","wrong stop ACK");
+        c.write("29999|RobotMode()");
+        require(pumpUntil([&]{return h.dashboardPeer->bytesAvailable()>0;}),"query not forwarded");
+        require(h.dashboardPeer->readAll()=="RobotMode()","wrong query");
+        h.dashboardPeer->write("0,{5},RobotMode();");
+        require(pumpUntil([&]{return c.bytesAvailable()>0;}),"query response missing");
+        require(c.readAll()=="0,{5},RobotMode();","wrong query response");
+        require(c.state()==QTcpSocket::ConnectedState,"query lost TCP");
+    });
     runner.run("camera observation expires without motion or zero-distance substitution", [] {
         RuntimeHarness h;h.start();relay::StreamDiagnostics diagnostics;
         diagnostics.cameraLastCaptureSteadyNs=relay::steadyNowNs()-1000000000LL;
