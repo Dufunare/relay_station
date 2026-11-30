@@ -153,6 +153,7 @@ private:
     qint64 m_motionWriteStartedNs = 0;
     bool m_motionActive = false;
     quint64 m_motionStopEpoch = 0;
+    QString m_lastMotionStopReason;
     bool m_safetyStopPending = false;
     bool m_safetyStopSent = false;
     bool m_safetyStopAck = false;
