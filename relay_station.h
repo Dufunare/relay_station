@@ -156,6 +156,7 @@ protected:
                 const auto pose=m_poseHistory.sample(input.captureSteadyNs,input.captureEndSteadyNs);
                 auto observation=depth.observe(gray,pose);
                 if(relay::steadyNowNs()-input.captureSteadyNs>200000000LL) {
+                    depth.invalidateLastMeasurement();
                     observation={};observation.reason="frame_too_old";
                 }
                 if(observation.valid) {
@@ -263,7 +264,10 @@ protected:
                 const std::string observationText=observation.valid
                     ? cv::format("OBS: axial depth %.1f mm (%d pts, %s)",observation.depth,observation.support,
                                  observation.fitMethod.toStdString().c_str())
-                    : "OBS: UNKNOWN - "+observation.reason.toStdString();
+                    : observation.held
+                        ? cv::format("OBS: LAST depth %.1f mm (%.1f s ago; NOT LIVE)",
+                                     observation.heldDepth,observation.heldAgeMs/1000.0)
+                        : "OBS: UNKNOWN - "+observation.reason.toStdString();
                 const int bannerY=std::max(0,annotated.rows-54);
                 cv::rectangle(annotated,{0,bannerY,annotated.cols,annotated.rows-bannerY},
                     cv::Scalar(20,20,20),cv::FILLED);

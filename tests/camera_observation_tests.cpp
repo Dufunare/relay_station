@@ -147,7 +147,53 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);try{
     b=a;b.time=a.time+300*motion_depth::ms;b.xyz={0,0,-12};
     depth=flowEstimator.observe(zoom,b);
     require(depth.valid&&std::abs(depth.depth-100)<12,"raw LK to measured metric depth");
-    require(!flowEstimator.observe(zoom,std::nullopt).valid,"missing pose retained old depth");
+    // At rest keep the last actual estimate as an explicitly historical
+    // value, not a refreshed depth_mm. Continued camera/pose evidence is
+    // required; a changed scene or resumed movement invalidates memory.
+    for(int i=1;i<=8;++i){b.time+=100*motion_depth::ms;depth=flowEstimator.observe(zoom,b);}
+    require(depth.held&&!depth.valid&&depth.heldAgeMs>0&&std::abs(depth.heldDepth-100)<12,
+            "stationary memory missing");
+    require(depth.json().contains("held_depth_mm")&&!depth.json().contains("depth_mm"),
+            "stationary memory serialized as live depth");
+    for(int i=0;i<25;++i){b.time+=100*motion_depth::ms;depth=flowEstimator.observe(zoom,b);}
+    require(depth.held&&!depth.valid&&depth.heldAgeMs>1800,"memory expired with motion references");
+    b.time+=100*motion_depth::ms;
+    require(!flowEstimator.observe(plain,b).held,"changed scene retained memory");
+    require(!flowEstimator.observe(zoom,std::nullopt).held,"missing pose retained memory");
+    motion_depth::Estimator resumed;
+    require(!resumed.observe(texture,a).valid,"first reference invalid");
+    b=a;b.time+=300*motion_depth::ms;b.xyz={0,0,-12};
+    require(resumed.observe(zoom,b).valid,"resume test source");
+    for(int i=0;i<7;++i){b.time+=100*motion_depth::ms;depth=resumed.observe(zoom,b);}
+    require(depth.held,"resume test memory");
+    b.time+=100*motion_depth::ms;b.speed=8;b.xyz[2]-=3;
+    require(!resumed.observe(zoom,b).held,"resumed motion retained held depth");
+    // Local scale on a compact surface amid unrelated background flow.
+    std::vector<Track> compact;
+    for(int y=0;y<3;++y)for(int x=0;x<3;++x){
+        const cv::Point2d p(90+22*x,90+22*y);
+        compact.push_back({p,p+(p-focus)*0.12});
+    }
+    for(int i=0;i<40;++i){
+        const cv::Point2d p(350+(i%8)*28,260+(i/8)*32);
+        compact.push_back({p,p+cv::Point2d((i%3-1)*12,(i%4-2)*5)});
+    }
+    const auto compactDepth=motion_depth::estimateLocalScale(compact,{640,480},12,0);
+    require(compactDepth.valid&&std::abs(compactDepth.depth-100)<5,"compact depth patch drowned by background");
+    // Exercise sequential feature ID propagation on several small zooms.
+    motion_depth::Estimator sequence;motion_depth::Pose s=a;s.speed=12;
+    sequence.observe(texture,s);
+    bool gotDepth=false;
+    for(int i=1;i<=10;++i){
+        cv::Mat frame;const double displacement=1.2*i;
+        const double scale=112.0/(112.0-displacement);
+        cv::warpAffine(texture,frame,cv::getRotationMatrix2D(cv::Point2f(320,240),0,scale),
+                       texture.size(),cv::INTER_LINEAR,cv::BORDER_CONSTANT,cv::Scalar(60));
+        s.time+=100*motion_depth::ms;s.xyz={0,0,-displacement};
+        auto estimate=sequence.observe(frame,s);
+        if(estimate.valid&&std::abs(estimate.depth-(112-displacement))<20)gotDepth=true;
+    }
+    require(gotDepth,"sequential feature tracking failed metric depth");
     std::cout<<"Motion depth: measured scale, multiple surfaces, retreat, rotation and stale rejection, pose interpolation, real optical flow passed\n";
     std::cout<<"Camera observation: metric scale, housing offset, tilted plane, warning, missing/invalid data, footprint and raw detector passed\n";
     return 0;
