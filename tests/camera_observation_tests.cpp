@@ -23,6 +23,9 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);try{
     require(!estimate(c,{}).valid,"missing corners accepted");
     require(!observe(c,cv::Mat(240,320,CV_8UC3)).valid,"resolution mismatch accepted");
     require(!observe(c,cv::Mat::zeros(480,640,CV_8UC3)).valid,"blank frame accepted");
+    const auto failed=observe(c,cv::Mat::zeros(480,640,CV_8UC1));
+    require(!failed.valid && failed.reason=="observation_processing_error",
+            "detector exception escaped into video pipeline");
     project({0,0,0},{40,-40,300});require(!estimate(c,pixels).valid,"unobserved surface extrapolated");
     project({0,0,0},{-60,-40,3000});require(!estimate(c,pixels).valid,"tiny marker accepted");
     require(!loadConfig("missing-config.json").valid(),"missing calibration accepted");

@@ -226,11 +226,12 @@ struct RuntimeHarness {
     }
 
     void observeSafetyStop(int timeoutMs=2000) {
-        require(pumpUntil([&]{return dashboardServer.hasPendingConnections();},timeoutMs),"stop reconnect missing");
-        delete dashboardPeer.data();
-        dashboardPeer=dashboardServer.nextPendingConnection();
-        require(pumpUntil([&]{return dashboardPeer->bytesAvailable()>0;}),"independent stop missing");
+        require(pumpUntil([&]{return dashboardPeer->bytesAvailable()>0;},timeoutMs),"independent stop missing");
         require(dashboardPeer->readAll()=="ResetRobot()","stop preceded by stale work");
+        require(!dashboardServer.hasPendingConnections() && !motionServer.hasPendingConnections(),
+                "fault replaced a live robot connection");
+        require(runtime.portConnected(relay::kDashboardPort) && runtime.portConnected(relay::kMotionPort),
+                "fault closed a robot connection");
     }
 
     QJsonObject hello(QTcpSocket* client, const QString& requestId = QStringLiteral("1"))
@@ -781,7 +782,7 @@ int main(int argc, char* argv[])
         require(replyIt != replies.cend() && (*replyIt)["raw_reply"] == "0,{5},RobotMode();",
                 "v2 correlated reply absent");
     });
-    runner.run("runtime rejects stale session and closes protocol connection", [] {
+    runner.run("runtime rejects stale session and preserves telemetry connection", [] {
         RuntimeHarness harness; harness.start();
         std::unique_ptr<QTcpSocket> client(harness.connectV2());
         harness.hello(client.get());
@@ -793,8 +794,36 @@ int main(int argc, char* argv[])
         require(!replies.isEmpty() && replies[0]["type"] == "error" &&
                     replies[0]["code"] == "session_mismatch",
                 "stale session was not rejected");
-        require(pumpUntil([&client] { return client->state() == QAbstractSocket::UnconnectedState; }),
-                "bad v2 connection remained open");
+        require(client->state() == QAbstractSocket::ConnectedState,"bad message closed v2");
+        const auto status=collectV2(client.get(),1);
+        require(!status.isEmpty(),"telemetry stopped after rejection");
+    });
+    runner.run("fatal legacy input preserves TCP and independent telemetry", [] {
+        RuntimeHarness h;h.start();QTcpSocket c;
+        c.connectToHost(QHostAddress::LocalHost,h.runtime.legacyServerPort());
+        require(pumpUntil([&]{return c.state()==QTcpSocket::ConnectedState;}),"connect");
+        std::unique_ptr<QTcpSocket> v2(h.connectV2());h.hello(v2.get());
+        c.write("12345|RobotMode()");
+        require(pumpUntil([&]{return c.bytesAvailable()>0;}),"fatal error missing");
+        require(c.readAll().startsWith("ERROR|"),"fatal error not reported");
+        require(c.state()==QTcpSocket::ConnectedState,"fatal input closed legacy");
+        c.write("29999|RobotMode()");
+        require(!collectV2(v2.get(),1).isEmpty(),"fatal legacy stopped telemetry");
+        require(h.dashboardPeer->bytesAvailable()==0,"broken input stream executed suffix");
+        c.abort(); // A real peer loss must not close the separate telemetry socket.
+        require(!collectV2(v2.get(),1).isEmpty() && v2->state()==QTcpSocket::ConnectedState,
+                "legacy peer loss closed telemetry");
+    });
+    runner.run("fatal v2 frame retains outbound status and legacy commands", [] {
+        RuntimeHarness h;h.start();std::unique_ptr<QTcpSocket> v2(h.connectV2());h.hello(v2.get());
+        v2->write(QByteArray(4,'\0'));
+        const auto replies=collectV2(v2.get(),2);
+        require(replies.size()>=2 && v2->state()==QTcpSocket::ConnectedState,"fatal v2 closed status stream");
+        QTcpSocket c;c.connectToHost(QHostAddress::LocalHost,h.runtime.legacyServerPort());
+        require(pumpUntil([&]{return c.state()==QTcpSocket::ConnectedState;}),"connect");
+        c.write("29999|RobotMode()");
+        require(pumpUntil([&]{return h.dashboardPeer->bytesAvailable()>0;}),"v2 fault blocked independent legacy");
+        require(h.dashboardPeer->readAll()=="RobotMode()","legacy command changed");
     });
     runner.run("runtime replacement connection gets a distinct session", [] {
         RuntimeHarness harness; harness.start();
@@ -965,14 +994,14 @@ int main(int argc, char* argv[])
         h.lease(next);next.write("30003|ServoP(7,8,9,4,5,6)");
         require(pumpUntil([&]{return next.bytesAvailable()>0;}),"ACK-only motion not rejected");
         require(next.readAll().contains("motion_interlocked"),"ACK substituted for actual idle");
-        require(pumpUntil([&]{return h.motionServer.hasPendingConnections();}),"motion connection not restored");
+        require(h.runtime.portConnected(relay::kMotionPort),"motion connection was closed");
         auto idle=validFeedbackFrame();idle[1028]=0;idle[1014]=0;
         putArray(&idle,480,std::array<double,6>{});
         putArray(&idle,672,std::array<double,6>{});
         h.feedbackPeer->write(idle);
         QElapsedTimer settle;settle.start();
         while(settle.elapsed()<80){QCoreApplication::processEvents();QThread::msleep(1);}
-        delete h.motionPeer.data();h.motionPeer=h.motionServer.nextPendingConnection();
+        h.motionPeer->readAll();
         next.write("29999|RelayHeartbeat()30003|ServoP(7,8,9,4,5,6)");
         require(pumpUntil([&]{return h.motionPeer->bytesAvailable()>0;}),"fresh idle did not restore new control");
         require(h.motionPeer->readAll()=="ServoP(7,8,9,4,5,6)","stale target replayed");
@@ -985,6 +1014,24 @@ int main(int argc, char* argv[])
         require(pumpUntil([&]{return h.motionPeer->bytesAvailable()>0;}),"motion missing");
         QTimer feed;QObject::connect(&feed,&QTimer::timeout,[&]{h.feedbackPeer->write(validFeedbackFrame());});
         feed.start(50);h.observeSafetyStop();
+        require(c.state()==QTcpSocket::ConnectedState,"heartbeat expiry closed control");
+    });
+    runner.run("heartbeat fault resumes new targets on the original connections", [] {
+        RuntimeHarness h;h.start();QTcpSocket c;
+        c.connectToHost(QHostAddress::LocalHost,h.runtime.legacyServerPort());
+        require(pumpUntil([&]{return c.state()==QTcpSocket::ConnectedState;}),"connect");
+        h.lease(c);c.write("30003|ServoP(1,2,3,4,5,6)");
+        require(pumpUntil([&]{return h.motionPeer->bytesAvailable()>0;}),"motion missing");
+        h.motionPeer->readAll();h.observeSafetyStop();
+        h.dashboardPeer->write("0,{},ResetRobot();");
+        QElapsedTimer ack;ack.start();pumpUntil([&]{return ack.elapsed()>30;});
+        auto idle=validFeedbackFrame();idle[1028]=0;idle[1014]=0;
+        putArray(&idle,480,std::array<double,6>{});putArray(&idle,672,std::array<double,6>{});
+        h.feedbackPeer->write(idle);
+        QElapsedTimer settle;settle.start();pumpUntil([&]{return settle.elapsed()>60;});
+        c.write("29999|RelayHeartbeat()30003|ServoP(7,8,9,4,5,6)");
+        require(pumpUntil([&]{return h.motionPeer->bytesAvailable()>0;}),"same-connection fault recovery failed");
+        require(h.motionPeer->readAll()=="ServoP(7,8,9,4,5,6)","old goal replayed");
     });
     runner.run("feedback timeout stops even while client heartbeat remains live", [] {
         RuntimeHarness h;h.start();QTcpSocket c;
@@ -994,6 +1041,7 @@ int main(int argc, char* argv[])
         require(pumpUntil([&]{return h.motionPeer->bytesAvailable()>0;}),"motion missing");
         QTimer beat;QObject::connect(&beat,&QTimer::timeout,[&]{c.write("29999|RelayHeartbeat()");});
         beat.start(50);h.observeSafetyStop();
+        require(c.state()==QTcpSocket::ConnectedState,"feedback expiry closed control");
     });
     runner.run("expired unsent online target never reaches robot", [] {
         RuntimeHarness h;h.start();QTcpSocket c;
@@ -1051,6 +1099,9 @@ int main(int argc, char* argv[])
             if(c.state()==QTcpSocket::ConnectedState)c.write("29999|RelayHeartbeat()"+target);
             h.feedbackPeer->write(validFeedbackFrame());
         });traffic.start(20);h.observeSafetyStop(5000);
+        traffic.stop();h.dashboardPeer->write("0,{},ResetRobot();");
+        // An ACK must not end stop attempts while old motion bytes remain uncertain.
+        h.observeSafetyStop(4000);
     });
     runner.run("failed stop acknowledgement stays interlocked and retries", [] {
         RuntimeHarness h;h.start();QTcpSocket c;

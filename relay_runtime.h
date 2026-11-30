@@ -149,6 +149,9 @@ private:
     qint64 m_lastControlHeartbeatNs = 0;
     qint64 m_motionWriteStartedNs = 0;
     bool m_motionActive = false;
+    bool m_motionTransportFault = false;
+    bool m_legacyInputFault = false;
+    bool m_v2InputFault = false;
     bool m_safetyStopPending = false;
     bool m_safetyStopSent = false;
     bool m_safetyStopAck = false;

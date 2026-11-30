@@ -185,6 +185,7 @@ bool RelayRuntime::start(const QString& robotIp,
         return true;
     }
     m_stopping = false;
+    m_motionTransportFault = false;
     if (m_safetyStopPending) { m_safetyStopSent = false; m_safetyStopAck = false; }
 
     // The Windows client attempts 8891 only once immediately after 8888 connects.
@@ -299,12 +300,12 @@ void RelayRuntime::replaceLegacyClient(QTcpSocket* socket)
         if (m_motionActive) tripMotionSafety(QStringLiteral("control client replaced"));
         ++m_diagnostics.sessionSwitches;
         closeLegacyClient();
-        closeV2Client();
         emit sessionReset();
     }
     ++m_legacyGeneration;
     ++m_diagnostics.legacyConnections;
     m_legacyFramer.reset();
+    m_legacyInputFault = false;
     m_lastControlHeartbeatNs = 0;
     m_pendingServo.reset();
     m_legacyOutput.clear();
@@ -325,7 +326,6 @@ void RelayRuntime::replaceLegacyClient(QTcpSocket* socket)
         m_legacyOutput.clear();
         m_legacyClient.clear();
         socket->deleteLater();
-        closeV2Client();
         emit sessionReset();
         emit legacyClientChanged(false);
         emit logMessage(QStringLiteral(">> Legacy 8888 client disconnected; session data cleared."));
@@ -348,6 +348,7 @@ void RelayRuntime::replaceV2Client(QTcpSocket* socket)
     m_pushRobotState = true;
     m_pushRelayStatus = true;
     m_v2Parser.reset();
+    m_v2InputFault = false;
     m_v2Output.clear();
     m_latestV2StateFrame.reset();
     m_latestV2StatusFrame.reset();
@@ -444,6 +445,7 @@ void RelayRuntime::readLegacyClient()
     if (!m_legacyClient) return;
     const qint64 receivedNs = steadyNowNs();
     const QByteArray bytes = m_legacyClient->readAll();
+    if (m_legacyInputFault) return; // Lost framing: drain, never reinterpret a suffix as a command.
     const qsizetype before = m_legacyFramer.bufferedBytes();
     const LegacyFeedResult result = m_legacyFramer.feed(bytes, receivedNs);
     if (before > 0 || (result.commands.isEmpty() && !bytes.isEmpty())) {
@@ -462,7 +464,8 @@ void RelayRuntime::readLegacyClient()
         queueLegacyBytes(QStringLiteral("ERROR|%1|%2;")
                              .arg(error.code, error.detail)
                              .toUtf8());
-        if (m_legacyClient) m_legacyClient->disconnectFromHost();
+        m_legacyInputFault = true;
+        if (m_motionActive) tripMotionSafety(QStringLiteral("control framing lost"));
     }
 }
 
@@ -512,12 +515,11 @@ void RelayRuntime::routeLegacyCommand(const LegacyCommand& command, qint64 recei
     if (name.compare(QStringLiteral("ResetRobot"), Qt::CaseInsensitive) == 0) {
         if (command.targetPort != kDashboardPort) return;
         m_pendingServo.reset();
-        const bool congested = m_motionSocket.bytesToWrite() || m_motionOutput.pendingBytes();
-        m_motionOutput.clear();
+        m_motionTransportFault = m_motionTransportFault ||
+            m_motionSocket.bytesToWrite() || m_motionOutput.pendingBytes();
         m_motionActive = false;
-        // Ordinary clutch release must preserve the feedback-visible channel.
-        // Abort only a congested transport; unsent application goals are gone.
-        if (congested) m_motionSocket.abort();
+        // Preserve the TCP stream, including any partially written command.
+        // An uncertain transport remains interlocked until an explicit restart.
         m_safetyStopPending = true;
         m_safetyStopAck = false;
         m_safetyStopSent = false;
@@ -566,10 +568,12 @@ void RelayRuntime::routeLegacyCommand(const LegacyCommand& command, qint64 recei
 void RelayRuntime::readV2Client()
 {
     if (!m_v2Client) return;
+    if (m_v2InputFault) { m_v2Client->readAll(); return; }
     const qint64 receivedNs = steadyNowNs();
     const V2FeedResult result = m_v2Parser.feed(m_v2Client->readAll());
     m_diagnostics.v2ReceivedFrames += static_cast<quint64>(result.messages.size());
     if (result.fatal) {
+        m_v2InputFault = true;
         const ProtocolError error = result.errors.front();
         protocolCloseV2(QStringLiteral("0"), error.code, error.detail);
         return;
@@ -904,28 +908,26 @@ bool RelayRuntime::motionLeaseHealthy() const
 
 void RelayRuntime::tripMotionSafety(const QString& reason)
 {
-    m_motionActive = false; // Set first: socket abort emits disconnected synchronously.
+    m_motionActive = false;
     m_pendingServo.reset();
-    m_motionOutput.clear();
+    m_motionTransportFault = m_motionTransportFault ||
+        m_motionSocket.bytesToWrite() || m_motionOutput.pendingBytes();
     m_motionWriteStartedNs = 0;
     m_lastControlHeartbeatNs = 0;
     m_safetyStopPending = true;
     m_safetyStopSent = false;
     m_safetyStopAck = false;
-    m_motionSocket.abort();
-    // A new dashboard TCP stream prevents old queries/replies from preceding
-    // or acknowledging this independent stop. Never enqueue stop behind work.
-    m_dashboardOutput.clear();
-    m_dashboardSocket.abort();
-    m_dashboardSocket.connectToHost(m_robotIp, m_dashboardPort);
+    // Keep every live connection. Do not discard a partially written command:
+    // doing so would splice the next command into its prefix.
+    sendSafetyStop();
     queueLegacyBytes("ERROR|motion_safety_stop|" + reason.toUtf8() + ";");
-    if (m_legacyClient) m_legacyClient->disconnectFromHost();
-    emit logMessage(QStringLiteral(">> Motion safety stop: %1; reconnect required.").arg(reason));
+    emit logMessage(QStringLiteral(">> Motion safety stop: %1; connections retained, waiting for confirmed idle.").arg(reason));
 }
 
 void RelayRuntime::sendSafetyStop()
 {
     if (!m_safetyStopPending || m_safetyStopSent || m_safetyStopAck ||
+        m_dashboardSocket.bytesToWrite() || m_dashboardOutput.pendingBytes() ||
         m_dashboardSocket.state() != QAbstractSocket::ConnectedState) return;
     if (routeToRobot(kDashboardPort, "ResetRobot()", &m_dashboardOutput)) {
         m_safetyStopSent = true;
@@ -944,15 +946,18 @@ void RelayRuntime::serviceMotionSafety()
             !state.errorStatus && !state.dragStatus && !state.jogStatus;
         for (double speed : state.tcpSpeedActual) idle = idle && std::abs(speed) < 0.1;
         for (double speed : state.qdActual) idle = idle && std::abs(speed) < 0.1;
-        if (m_safetyStopAck && idle) {
+        if (m_safetyStopAck && idle && !m_motionTransportFault) {
             m_safetyStopPending = false;
             m_safetyStopSent = false;
             emit logMessage(QStringLiteral(">> Stop acknowledged and fresh physical idle confirmed."));
-        } else if (!m_safetyStopAck && m_safetyStopSent &&
+        } else if ((!m_safetyStopAck || m_motionTransportFault) && m_safetyStopSent &&
                    now - m_safetyStopSentNs > kRobotReplyTimeoutNs) {
             m_safetyStopSent = false;
-            m_dashboardSocket.abort();
-            m_dashboardSocket.connectToHost(m_robotIp, m_dashboardPort);
+            m_safetyStopAck = false;
+            // Retry only after previous bytes have drained; never grow a stop queue.
+            // A retained congested motion stream may deliver old bytes after an
+            // earlier stop ACK, so keep requesting stop while that fault is latched.
+            sendSafetyStop();
         } else sendSafetyStop();
         return;
     }
@@ -1235,7 +1240,8 @@ void RelayRuntime::expireRequests()
     if (const auto error = m_legacyFramer.expireIncomplete(steadyNowNs())) {
         ++m_diagnostics.legacyParseFailures;
         queueLegacyBytes(QStringLiteral("ERROR|%1|%2;").arg(error->code, error->detail).toUtf8());
-        if (m_legacyClient) m_legacyClient->disconnectFromHost();
+        m_legacyInputFault = true;
+        if (m_motionActive) tripMotionSafety(QStringLiteral("control frame timed out"));
     }
     const QVector<PendingRequest> expired = m_replyLedger.expire(steadyNowNs());
     for (const PendingRequest& request : expired) {
@@ -1269,7 +1275,7 @@ void RelayRuntime::protocolCloseV2(const QString& requestId,
 {
     ++m_diagnostics.v2ProtocolRejects;
     queueV2Object(makeError(requestId, m_v2SessionId, code, detail));
-    if (m_v2Client) m_v2Client->disconnectFromHost();
+    // Reject this message without closing telemetry or video connections.
 }
 
 void RelayRuntime::markPortChanged(int port)

@@ -109,7 +109,7 @@ inline Result estimate(const Config& c,const std::vector<cv::Point2f>& pixels) {
     out.awayNormal=normal;out.near=out.gapMm<=c.warningMm;
     out.valid=true;out.reason="marked_plane_only";return out;
 }
-inline Result observe(const Config& c,const cv::Mat& image) {
+inline Result observe(const Config& c,const cv::Mat& image) try {
     Result out;
     if(!c.enabled){out.reason="disabled";return out;}
     if(!c.valid()){out.reason=c.error;return out;}
@@ -120,5 +120,7 @@ inline Result observe(const Config& c,const cv::Mat& image) {
         out.reason="marker_not_found";return out;}
     cv::cornerSubPix(gray,corners,{5,5},{-1,-1},{cv::TermCriteria::EPS|cv::TermCriteria::COUNT,30,0.01});
     return estimate(c,corners);
+} catch(const cv::Exception&) {
+    Result out;out.reason="observation_processing_error";return out;
 }
 } // namespace camera_observation

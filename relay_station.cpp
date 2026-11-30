@@ -331,8 +331,8 @@ RelayStation::RelayStation(QWidget* parent)
             ? "QLabel { background-color: #00FF00; border-radius: 8px; border: 1px solid #00AA00; }"
             : "QLabel { background-color: #FF0000; border-radius: 8px; border: 1px solid #AA0000; }");
     });
-    connect(m_runtime, &relay::RelayRuntime::sessionReset,
-            this, &RelayStation::stopCompatibilityStreams);
+    // Video/UDP subscriptions have their own heartbeat and explicit stop.
+    // A control/telemetry session fault must not blank the camera display.
     connect(m_runtime, &relay::RelayRuntime::commandRouted,
             this, [this](int targetPort, const QByteArray& command, double latencyMs) {
         updateProcessLatencyUI(0, latencyMs);
