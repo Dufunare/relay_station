@@ -143,6 +143,9 @@ private:
     void tripMotionSafety(const QString& reason);
     void sendSafetyStop();
     bool motionLeaseHealthy() const;
+    QString motionLeaseProblem() const;
+    QString motionBlockReason() const;
+    void rejectUnroutedLegacy(const QString& name,const QString& code,const QString& detail);
     struct PendingServo { QByteArray command; qint64 receivedNs; };
     std::optional<PendingServo> m_pendingServo;
     QTimer m_motionSafetyTimer;
