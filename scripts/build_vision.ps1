@@ -37,4 +37,6 @@ if([Math]::Abs($syntheticConfig.camera_matrix[0]-600) -gt 30 -or
 if($CompileRelay){
     $config=Join-Path $root 'x64/Vision/relay_vision_compile/release/camera_safety.json'
     if(!(Test-Path -LiteralPath $config)){Copy-Item -LiteralPath (Join-Path $root 'camera_safety.json') -Destination $config}
+    $motionConfig=Join-Path $root 'x64/Vision/relay_vision_compile/release/motion_depth.json'
+    if(!(Test-Path -LiteralPath $motionConfig)){Copy-Item -LiteralPath (Join-Path $root 'motion_depth.json') -Destination $motionConfig}
 }

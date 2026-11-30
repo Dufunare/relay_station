@@ -568,6 +568,7 @@ void RelayStation::onRobotStateAvailable()
 {
     if (!m_runtime) return;
     const relay::RobotStateSnapshot state = m_runtime->latestState();
+    if (m_videoThread)m_videoThread->offerRobotState(state);
     if (!state.valid) return;
 
     if (!m_twinTargetIp.isNull() && m_udpTwinSocket) {
@@ -650,11 +651,12 @@ void RelayStation::ensureVideoThread()
             return;
         }
         relay::EncodedCameraFrame outgoing = *frame;
-        m_streamDiagnostics.cameraObservation=outgoing.observation;
         outgoing.metadata.sendSteadyNs = relay::steadyNowNs();
         const qint64 sent = m_udpCommandSocket->writeDatagram(
             outgoing.bytes, m_videoTargetIp, m_videoTargetPort);
         if (sent == outgoing.bytes.size()) {
+            // Keep observation and its age tied to the same dispatched frame.
+            m_streamDiagnostics.cameraObservation=outgoing.observation;
             ++m_streamDiagnostics.videoSent;
             m_streamDiagnostics.cameraFrameSeq = outgoing.metadata.frameSeq;
             m_streamDiagnostics.cameraLastCaptureSteadyNs = outgoing.metadata.captureSteadyNs;

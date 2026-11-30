@@ -1,7 +1,7 @@
 #pragma once
 
 #include "relay_runtime.h"
-#include "camera_observation.h"
+#include "motion_depth.h"
 #include <QCoreApplication>
 #include "ui_relay_station.h"
 
@@ -82,6 +82,7 @@ public:
             m_pendingFrame.reset();
         }
         m_frames.clear();
+        m_poseHistory.clear();
         start();
     }
 
@@ -97,13 +98,18 @@ public:
         m_frames.clear();
     }
 
-    void offerFrame(const cv::Mat& frame, quint64 frameSeq, qint64 captureSteadyNs)
+    void offerRobotState(const relay::RobotStateSnapshot& state) {
+        if(m_running)m_poseHistory.append(state);
+    }
+    void offerFrame(const cv::Mat& frame, quint64 frameSeq, qint64 captureSteadyNs,
+                    qint64 captureEndSteadyNs)
     {
         if (!m_running || frame.empty()) return;
         RawCameraFrame incoming;
         incoming.image = frame.clone();
         incoming.frameSeq = frameSeq;
         incoming.captureSteadyNs = captureSteadyNs;
+        incoming.captureEndSteadyNs = captureEndSteadyNs;
         {
             QMutexLocker locker(&m_inputMutex);
             if (!m_running) return;
@@ -127,8 +133,8 @@ signals:
 protected:
     void run() override
     {
-        const auto observationConfig=camera_observation::loadConfig(
-            QCoreApplication::applicationDirPath()+"/camera_safety.json");
+        motion_depth::Estimator depth(motion_depth::loadConfig(
+            QCoreApplication::applicationDirPath()+"/motion_depth.json"));
         qint64 previousProcessedNs = 0;
         double smoothedFps = 0.0;
         while (m_running) {
@@ -145,13 +151,18 @@ protected:
 
             try {
                 cv::Mat annotated = input.image.clone();
-                auto observation=camera_observation::observe(observationConfig,input.image);
-                const auto observationNow=relay::steadyNowNs();
-                if(observationNow-input.captureSteadyNs>200000000LL) {
-                    observation={};observation.reason="frame_too_old";
-                }
                 cv::Mat gray;
                 cv::cvtColor(input.image, gray, cv::COLOR_BGR2GRAY);
+                const auto pose=m_poseHistory.sample(input.captureSteadyNs,input.captureEndSteadyNs);
+                auto observation=depth.observe(gray,pose);
+                if(relay::steadyNowNs()-input.captureSteadyNs>200000000LL) {
+                    observation={};observation.reason="frame_too_old";
+                }
+                if(observation.valid) {
+                    for(const auto& point:observation.supportedPoints)
+                        cv::circle(annotated,cv::Point(cvRound(point.x),cvRound(point.y)),5,
+                                   cv::Scalar(255,200,40),2,cv::LINE_AA);
+                }
 
                 cv::Scalar meanValue;
                 cv::Scalar deviation;
@@ -250,13 +261,13 @@ protected:
                                cv::MARKER_CROSS, 20, 1, cv::LINE_AA);
 
                 const std::string observationText=observation.valid
-                    ? cv::format("OBS ONLY: camera-plane gap %.1f mm (RMS %.2f px)",observation.gapMm,observation.reprojectionPx)
+                    ? cv::format("OBS: axial depth %.1f mm (%d pts, dZ %.1f mm)",observation.depth,observation.support,observation.axial)
                     : "OBS ONLY: distance UNKNOWN - "+observation.reason.toStdString();
                 const int bannerY=std::max(0,annotated.rows-54);
                 cv::rectangle(annotated,{0,bannerY,annotated.cols,annotated.rows-bannerY},
                     cv::Scalar(20,20,20),cv::FILLED);
                 cv::putText(annotated,observationText,{8,bannerY+19},cv::FONT_HERSHEY_SIMPLEX,0.43,{255,255,255},1,cv::LINE_AA);
-                cv::putText(annotated,"Warning threshold is set in Touch UI; marked surface only",
+                cv::putText(annotated,"Tracked texture only; not housing clearance or collision detection",
                     {8,bannerY+41},cv::FONT_HERSHEY_SIMPLEX,0.42,{100,210,255},1,cv::LINE_AA);
 
                 std::vector<uchar> buffer;
@@ -284,7 +295,7 @@ protected:
                                           static_cast<qsizetype>(buffer.size()));
                 output.observation=observation.json();
                 output.observation.insert("frame_seq",QString::number(input.frameSeq));
-                output.observation.insert("calibration_id",observationConfig.calibrationId);
+                // No calibration ID: metric scale is measured robot translation.
                 output.metadata.frameSeq = input.frameSeq;
                 output.metadata.captureSteadyNs = input.captureSteadyNs;
                 output.metadata.encodedSteadyNs = encodedNs;
@@ -305,6 +316,7 @@ private:
         cv::Mat image;
         quint64 frameSeq = 0;
         qint64 captureSteadyNs = 0;
+        qint64 captureEndSteadyNs = 0;
     };
 
     std::atomic<bool> m_running{false};
@@ -312,6 +324,7 @@ private:
     QWaitCondition m_inputReady;
     std::optional<RawCameraFrame> m_pendingFrame;
     relay::LatestFrameQueue m_frames;
+    motion_depth::PoseHistory m_poseHistory;
     std::atomic<quint64> m_inputDrops{0};
     std::atomic<quint64> m_oversizedFrames{0};
     std::atomic<quint64> m_processingFailures{0};
@@ -345,6 +358,7 @@ public:
         m_processor.stopProcessing();
     }
 
+    void offerRobotState(const relay::RobotStateSnapshot& state) {m_processor.offerRobotState(state);}
     std::optional<relay::EncodedCameraFrame> takeLatestFrame() { return m_processor.takeLatestFrame(); }
     quint64 captureFailures() const { return m_captureFailures.load(); }
     quint64 encodeFailures() const
@@ -380,7 +394,7 @@ protected:
                 QThread::msleep(33);
                 continue;
             }
-            m_processor.offerFrame(frame, ++m_frameSeq, captureNs);
+            m_processor.offerFrame(frame, ++m_frameSeq, captureNs, relay::steadyNowNs());
             QThread::msleep(33);
         }
         capture.release();

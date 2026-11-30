@@ -1,4 +1,5 @@
 #include "../camera_observation.h"
+#include "../motion_depth.h"
 #include <QCoreApplication>
 #include <QTemporaryFile>
 #include <QDir>
@@ -52,6 +53,65 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);try{
             require(cv::imwrite(directory.filePath(QString("view_%1.png").arg(i,2,10,QChar('0'))).toStdString(),rendered),"synthetic image save");
         }
     }
+    // Motion-depth tests need no calibration, marker, device or robot command.
+    using motion_depth::Track;
+    const cv::Point2d focus(300,220);
+    std::vector<Track> tracks;
+    auto appendPatch=[&](int x0,int y0,double z,double dz){
+        for(int y=0;y<4;++y)for(int x=0;x<4;++x){
+            const cv::Point2d a(x0+18*x,y0+18*y);
+            tracks.push_back({a,a+(a-focus)*(dz/z)});
+        }
+    };
+    appendPatch(90,90,70,12);appendPatch(380,300,240,12);
+    for(int i=0;i<4;++i)tracks.push_back({{120.0+20*i,320},{140.0+20*i,315}});
+    auto depth=motion_depth::estimateTracks(tracks,{640,480},12);
+    require(depth.valid&&std::abs(depth.depth-70)<1.5&&depth.support>=5,"nearest supported multi-depth patch");
+    require(!depth.json().contains("gap_mm")&&depth.json().contains("depth_mm"),"optical depth mislabeled as clearance");
+    require(!motion_depth::estimateTracks(tracks,{640,480},0).valid,"stationary/sideways depth invented");
+    require(!motion_depth::estimateTracks(tracks,{640,480},-12).valid,"wrong motion sign accepted");
+    tracks.clear();appendPatch(90,90,100,-12);appendPatch(380,300,250,-12);
+    depth=motion_depth::estimateTracks(tracks,{640,480},-12);
+    require(depth.valid&&std::abs(depth.depth-100)<1.5,"retreat sign/scale");
+    motion_depth::Pose a,b;a.time=100*motion_depth::ms;b.time=500*motion_depth::ms;
+    a.generation=b.generation=1;a.q=b.q={0,1,0,0}; // tool +Z points down
+    b.xyz={0,0,-12};
+    const auto baseline=motion_depth::baseline(a,b,{});
+    require(baseline&&std::abs(baseline->axial-12)<1e-9,"actual TCP millimetres / mounted axis");
+    b.xyz={12,0,0};require(!motion_depth::baseline(a,b,{}),"pure lateral movement accepted");
+    b.xyz={0,0,-12};b.q={0,std::cos(0.01),0,std::sin(0.01)};
+    require(!motion_depth::baseline(a,b,{}),"rotation accepted");
+    b.q=a.q;b.generation=2;require(!motion_depth::baseline(a,b,{}),"cross-session baseline accepted");
+    motion_depth::PoseHistory history;relay::RobotStateSnapshot feedback;
+    feedback.valid=true;feedback.stateSeq=1;feedback.connectionGeneration=1;
+    feedback.relayReceiveSteadyNs=100*motion_depth::ms;feedback.actualQuaternion={0,1,0,0};
+    history.append(feedback);
+    feedback.stateSeq=2;feedback.relayReceiveSteadyNs=120*motion_depth::ms;feedback.toolVectorActual[2]=-2;
+    history.append(feedback);
+    const auto interpolated=history.sample(105*motion_depth::ms,115*motion_depth::ms);
+    require(interpolated&&std::abs(interpolated->xyz[2]+1)<1e-9,"pose timestamp interpolation");
+    require(!history.sample(300*motion_depth::ms,310*motion_depth::ms),"stale feedback accepted");
+    motion_depth::Estimator estimator;
+    cv::Mat plain(480,640,CV_8UC1,cv::Scalar(127));
+    require(!estimator.observe(plain,a).valid,"blank image depth invented");
+    // Real optical-flow path with non-periodic texture and a known zoom.
+    cv::Mat texture(480,640,CV_8UC1,cv::Scalar(60));
+    cv::RNG rng(472);
+    for(int i=0;i<170;++i){
+        const cv::Point p(rng.uniform(60,580),rng.uniform(50,430));
+        cv::rectangle(texture,cv::Rect(p.x,p.y,rng.uniform(4,12),rng.uniform(4,12)),
+                      cv::Scalar(rng.uniform(90,255)),cv::FILLED);
+    }
+    cv::Mat zoom;
+    cv::warpAffine(texture,zoom,cv::getRotationMatrix2D(cv::Point2f(320,240),0,1.12),
+                   texture.size(),cv::INTER_LINEAR,cv::BORDER_CONSTANT,cv::Scalar(60));
+    motion_depth::Estimator flowEstimator;
+    require(!flowEstimator.observe(texture,a).valid,"first frame produced depth");
+    b=a;b.time=a.time+300*motion_depth::ms;b.xyz={0,0,-12};
+    depth=flowEstimator.observe(zoom,b);
+    require(depth.valid&&std::abs(depth.depth-100)<12,"raw LK to measured metric depth");
+    require(!flowEstimator.observe(zoom,std::nullopt).valid,"missing pose retained old depth");
+    std::cout<<"Motion depth: measured scale, multiple surfaces, retreat, rotation and stale rejection, pose interpolation, real optical flow passed\n";
     std::cout<<"Camera observation: metric scale, housing offset, tilted plane, warning, missing/invalid data, footprint and raw detector passed\n";
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}
