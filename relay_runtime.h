@@ -139,24 +139,6 @@ private:
     void protocolCloseV2(const QString& requestId, const QString& code, const QString& detail);
     void markPortChanged(int port);
     void emitFeedbackErrorLimited(const ProtocolError& error);
-    void serviceMotionSafety();
-    void tripMotionSafety(const QString& reason);
-    void sendSafetyStop();
-    bool motionLeaseHealthy() const;
-    struct PendingServo { QByteArray command; qint64 receivedNs; };
-    std::optional<PendingServo> m_pendingServo;
-    QTimer m_motionSafetyTimer;
-    qint64 m_lastControlHeartbeatNs = 0;
-    qint64 m_motionWriteStartedNs = 0;
-    bool m_motionActive = false;
-    bool m_motionTransportFault = false;
-    bool m_legacyInputFault = false;
-    bool m_v2InputFault = false;
-    bool m_safetyStopPending = false;
-    bool m_safetyStopSent = false;
-    bool m_safetyStopAck = false;
-    quint64 m_safetyStopAckSeq = 0;
-    qint64 m_safetyStopSentNs = 0;
 
     QTcpServer m_legacyServer;
     QTcpServer m_v2Server;
@@ -172,6 +154,8 @@ private:
 
     LegacyCommandFramer m_legacyFramer;
     V2FrameParser m_v2Parser;
+    bool m_legacyInputFault = false;
+    bool m_v2InputFault = false;
     RobotReplyFramer m_dashboardReplyFramer;
     RobotReplyFramer m_motionReplyFramer;
     FeedbackStreamParser m_feedbackParser;
