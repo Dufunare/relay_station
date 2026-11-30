@@ -319,11 +319,6 @@ RelayStation::RelayStation(QWidget* parent)
     // 默认开启控制流
     ui.chk_show_control->setChecked(true);
 
-    // Presentation must remain bounded: the relay runtime shares this
-    // event loop with the widgets and has real motion deadlines.
-    ui.txt_state_log->setMaximumBlockCount(1000);
-    ui.txt_control_log->setMaximumBlockCount(1000);
-    ui.txt_feedback_log->setMaximumBlockCount(1000);
     m_runtime = new relay::RelayRuntime(this);
     connect(m_runtime, &relay::RelayRuntime::logMessage,
             ui.txt_state_log, &QPlainTextEdit::appendPlainText);
@@ -341,20 +336,8 @@ RelayStation::RelayStation(QWidget* parent)
     connect(m_runtime, &relay::RelayRuntime::commandRouted,
             this, [this](int targetPort, const QByteArray& command, double latencyMs) {
         updateProcessLatencyUI(0, latencyMs);
-        const bool online = targetPort == relay::kMotionPort &&
-            (command.startsWith("ServoP(") || command.startsWith("ServoJ("));
-        if (online) {
-            // Sample only the high-rate display; actual commands, replies,
-            // and safety processing are not rate limited by this log.
-            if (m_onlineControlLogTimer.isValid() &&
-                m_onlineControlLogTimer.elapsed() < 100) return;
-            m_onlineControlLogTimer.restart();
-            ui.txt_control_log->appendPlainText(
-                QString(">> [online sample] Route to %1: %2").arg(targetPort).arg(QString::fromUtf8(command)));
-        } else {
-            ui.txt_control_log->appendPlainText(
-                QString(">> Route to %1: %2").arg(targetPort).arg(QString::fromUtf8(command)));
-        }
+        ui.txt_control_log->appendPlainText(
+            QString(">> Route to %1: %2").arg(targetPort).arg(QString::fromUtf8(command)));
     });
     connect(m_runtime, &relay::RelayRuntime::robotReplyObserved,
             this, [this](int targetPort, const QByteArray& reply, double latencyMs) {
@@ -848,9 +831,7 @@ void RelayStation::updateProcessLatencyUI(int channelIndex, double latencyMs) {
     else if (channelIndex == 2) currentX = ++m_packetCountVideo;
     else if (channelIndex == 3) currentX = ++m_packetCountFeedback;
 
-    auto* graph = ui.plot_relay_latency->graph(channelIndex);
-    graph->addData(currentX, latencyMs);
-    if (currentX > 200) graph->data()->removeBefore(currentX - 200);
+    ui.plot_relay_latency->graph(channelIndex)->addData(currentX, latencyMs);
 
     if (channelIndex == 0 || channelIndex == 1 || channelIndex == 2) {
         double sum = 0;
@@ -879,15 +860,7 @@ void RelayStation::updateProcessLatencyUI(int channelIndex, double latencyMs) {
     if (refX > 100) ui.plot_relay_latency->xAxis->setRange(refX - 100, refX);
     else ui.plot_relay_latency->xAxis->setRange(0, 100);
 
-    // No synchronous repaint per ServoP: coalesce plot rendering to 20Hz
-    // while retaining recent samples and leaving all transport deadlines intact.
-    if (!m_processPlotUpdatePending) {
-        m_processPlotUpdatePending = true;
-        QTimer::singleShot(50, this, [this] {
-            m_processPlotUpdatePending = false;
-            ui.plot_relay_latency->replot(QCustomPlot::rpQueuedReplot);
-        });
-    }
+    ui.plot_relay_latency->replot();
 }
 
 void RelayStation::updateNetworkLatencyUI(double netLatency) {
@@ -896,9 +869,7 @@ void RelayStation::updateNetworkLatencyUI(double netLatency) {
         m_networkLatencyHistory.removeFirst();
     }
     int currentX = ++m_packetCountNetwork;
-    auto* graph = ui.plot_network_latency->graph(0);
-    graph->addData(currentX, netLatency);
-    if (currentX > 200) graph->data()->removeBefore(currentX - 200);
+    ui.plot_network_latency->graph(0)->addData(currentX, netLatency);
 
     if (ui.group_network_latency->isChecked()) {
         double sum = 0;

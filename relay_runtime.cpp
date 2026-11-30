@@ -3,7 +3,6 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QNetworkProxy>
-#include <QRegularExpression>
 #include <QUuid>
 
 #include <algorithm>
@@ -20,15 +19,6 @@ int replyControllerCode(const QByteArray& rawReply)
     bool ok = false;
     const int code = codeBytes.toInt(&ok);
     return ok ? code : std::numeric_limits<int>::min();
-}
-
-// A successful stop response must still match the exact command and
-// empty result; insignificant formatting differences are not a failure.
-bool isSuccessfulResetReply(const QByteArray& reply)
-{
-    static const QRegularExpression pattern(
-        QStringLiteral(R"(^\s*0\s*,\s*\{\s*\}\s*,\s*ResetRobot\s*\(\s*\)\s*;\s*$)"));
-    return pattern.match(QString::fromUtf8(reply)).hasMatch();
 }
 
 bool isMotionCommand(const QString& name)
@@ -87,7 +77,6 @@ RelayRuntime::RelayRuntime(QObject* parent)
     });
     connect(&m_motionSocket, &QTcpSocket::bytesWritten, this, [this] {
         drainSocket(&m_motionSocket, &m_motionOutput);
-        scheduleServoDispatch();
     });
 
     m_housekeepingTimer.setInterval(100);
@@ -101,9 +90,6 @@ RelayRuntime::RelayRuntime(QObject* parent)
         emit connectionStatusChanged();
     });
     m_robotReconnectTimer.setInterval(1000);
-    m_motionSafetyTimer.setInterval(20);
-    m_motionSafetyTimer.setTimerType(Qt::PreciseTimer);
-    connect(&m_motionSafetyTimer, &QTimer::timeout, this, &RelayRuntime::serviceMotionSafety);
     connect(&m_robotReconnectTimer, &QTimer::timeout, this, [this] {
         if (!m_running) return;
         const auto reconnect = [this](QTcpSocket* socket, quint16 port) {
@@ -124,12 +110,7 @@ RelayRuntime::~RelayRuntime()
 
 void RelayRuntime::configureRobotSocket(QTcpSocket* socket, int port)
 {
-    connect(socket, &QTcpSocket::connected, this, [socket, port] {
-        socket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
-        if (port == kMotionPort) socket->setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, 4096);
-    });
     connect(socket, &QTcpSocket::connected, this, [this, port] {
-        if (port == kDashboardPort && m_safetyStopPending) sendSafetyStop();
         if (port == kFeedbackPort) {
             m_feedbackParser.connected();
             m_stateStore.invalidate(m_feedbackParser.connectionGeneration());
@@ -140,8 +121,6 @@ void RelayRuntime::configureRobotSocket(QTcpSocket* socket, int port)
         emit connectionStatusChanged();
     });
     connect(socket, &QTcpSocket::disconnected, this, [this, port] {
-        if (m_motionActive && !m_stopping)
-            tripMotionSafety(QStringLiteral("robot port disconnected"));
         markPortChanged(port);
         QVector<PendingRequest> interrupted;
         if (port == kDashboardPort) {
@@ -196,7 +175,6 @@ bool RelayRuntime::start(const QString& robotIp,
         return true;
     }
     m_stopping = false;
-    if (m_safetyStopPending) { m_safetyStopSent = false; m_safetyStopAck = false; }
 
     // The Windows client attempts 8891 only once immediately after 8888 connects.
     // Therefore v2 must be listening before the legacy listener is exposed.
@@ -226,7 +204,6 @@ bool RelayRuntime::start(const QString& robotIp,
     m_housekeepingTimer.start();
     m_statusHeartbeatTimer.start();
     m_robotReconnectTimer.start();
-    m_motionSafetyTimer.start();
     emit logMessage(QStringLiteral(">> Reliable v2 server started on %1 before legacy server on %2.")
                         .arg(m_v2Server.serverPort())
                         .arg(m_legacyServer.serverPort()));
@@ -242,16 +219,6 @@ void RelayRuntime::stop()
         return;
     }
     m_stopping = true;
-    // Best effort on application shutdown; autonomous recovery requires the
-    // relay process to remain alive. Never leave unsent servo targets behind.
-    if (m_motionActive) tripMotionSafety(QStringLiteral("relay shutdown"));
-    if (m_safetyStopPending) {
-        if (m_dashboardSocket.state() == QAbstractSocket::ConnectingState)
-            m_dashboardSocket.waitForConnected(100);
-        sendSafetyStop();
-        if (m_dashboardSocket.bytesToWrite()) m_dashboardSocket.waitForBytesWritten(100);
-    }
-    m_motionSafetyTimer.stop();
     m_relayUiStateGate.reset();
     ++m_diagnostics.stopCount;
     m_legacyServer.close();
@@ -307,7 +274,6 @@ void RelayRuntime::acceptV2Client()
 void RelayRuntime::replaceLegacyClient(QTcpSocket* socket)
 {
     if (m_legacyClient) {
-        if (m_motionActive) tripMotionSafety(QStringLiteral("control client replaced"));
         ++m_diagnostics.sessionSwitches;
         closeLegacyClient();
         closeV2Client();
@@ -316,8 +282,6 @@ void RelayRuntime::replaceLegacyClient(QTcpSocket* socket)
     ++m_legacyGeneration;
     ++m_diagnostics.legacyConnections;
     m_legacyFramer.reset();
-    m_lastControlHeartbeatNs = 0;
-    m_pendingServo.reset();
     m_legacyOutput.clear();
     m_legacyClient = socket;
     socket->setParent(this);
@@ -329,7 +293,6 @@ void RelayRuntime::replaceLegacyClient(QTcpSocket* socket)
     });
     connect(socket, &QTcpSocket::disconnected, this, [this, socket] {
         if (m_legacyClient != socket) return;
-        if (m_motionActive) tripMotionSafety(QStringLiteral("control client disconnected"));
         ++m_diagnostics.legacyDisconnects;
         m_replyLedger.clearConnection(RequestOrigin::Legacy8888, m_legacyGeneration);
         m_legacyFramer.reset();
@@ -373,7 +336,6 @@ void RelayRuntime::replaceV2Client(QTcpSocket* socket)
     connect(socket, &QTcpSocket::bytesWritten, this, [this] { drainV2Output(); });
     connect(socket, &QTcpSocket::disconnected, this, [this, socket] {
         if (m_v2Client != socket) return;
-        if (m_motionActive) tripMotionSafety(QStringLiteral("telemetry client disconnected"));
         ++m_diagnostics.v2Disconnects;
         const QString oldSession = m_v2SessionId;
         m_v2Client.clear();
@@ -387,8 +349,6 @@ void RelayRuntime::replaceV2Client(QTcpSocket* socket)
 
 void RelayRuntime::closeLegacyClient()
 {
-    m_pendingServo.reset();
-    m_lastControlHeartbeatNs = 0;
     if (!m_legacyClient) return;
     QTcpSocket* socket = m_legacyClient;
     m_legacyClient.clear();
@@ -402,7 +362,6 @@ void RelayRuntime::closeLegacyClient()
 
 void RelayRuntime::closeV2Client()
 {
-    if (m_v2Client && m_motionActive) tripMotionSafety(QStringLiteral("telemetry client replaced"));
     if (!m_v2Client) {
         invalidateV2Session();
         return;
@@ -433,9 +392,6 @@ void RelayRuntime::invalidateV2Session()
 
 void RelayRuntime::clearSessionData()
 {
-    m_pendingServo.reset();
-    m_motionActive = false;
-    m_lastControlHeartbeatNs = 0;
     m_replyLedger.clearAll();
     m_legacyFramer.reset();
     m_v2Parser.reset();
@@ -464,62 +420,25 @@ void RelayRuntime::readLegacyClient()
         ++m_diagnostics.legacyCoalescedReads;
     }
     m_diagnostics.legacyFrames += static_cast<quint64>(result.commands.size());
+    for (const LegacyCommand& command : result.commands) {
+        routeLegacyCommand(command, receivedNs);
+    }
     if (result.fatal) {
-        m_pendingServo.reset();
         ++m_diagnostics.legacyParseFailures;
         const ProtocolError error = result.errors.front();
         queueLegacyBytes(QStringLiteral("ERROR|%1|%2;")
                              .arg(error.code, error.detail)
                              .toUtf8());
         if (m_legacyClient) m_legacyClient->disconnectFromHost();
-        return;
     }
-    for (const LegacyCommand& command : result.commands) {
-        if (!m_legacyClient || m_legacyClient->state()!=QAbstractSocket::ConnectedState) break;
-        routeLegacyCommand(command, receivedNs);
-    }
-    // Coalesce a complete receive batch before dispatch. A ResetRobot in
-    // the same batch must cancel the pending goal before any robot write.
-    scheduleServoDispatch();
 }
 
 void RelayRuntime::routeLegacyCommand(const LegacyCommand& command, qint64 receivedNs)
 {
     const QString name = commandName(command.command);
-    if (command.targetPort == kDashboardPort && command.command.trimmed() == "RelayHeartbeat()") {
-        m_lastControlHeartbeatNs = receivedNs;
-        return; // Relay-local lease; never forward to the controller.
-    }
-    const bool motion = command.targetPort == kMotionPort || isMotionCommand(name) ||
-                        name.compare(QStringLiteral("MoveJog"), Qt::CaseInsensitive) == 0;
-    if (motion && (!motionLeaseHealthy() || m_safetyStopPending)) {
-        const auto reason=motionBlockReason();
-        if (m_motionActive || m_pendingServo) {
-            tripMotionSafety(QStringLiteral("motion lease invalid: ")+reason);
-        } else {
-            queueLegacyBytes(QStringLiteral("ERROR|motion_interlocked|%1;").arg(reason).toUtf8());
-            emit logMessage(QStringLiteral(">> Motion rejected before routing: %1 (%2)").arg(name,reason));
-        }
-        return;
-    }
-    if (m_safetyStopPending && name != QStringLiteral("RobotMode") &&
-        name != QStringLiteral("GetPose") && name != QStringLiteral("GetAngle") &&
-        name != QStringLiteral("GetErrorID") && name != QStringLiteral("EmergencyStop") &&
-        name != QStringLiteral("DisableRobot")) {
-        // A duplicate stop cannot start a new stop generation or replace
-        // the original ACK. Report the existing independent stop as a
-        // correlated refusal, never as a successful stop or a transport fault.
-        if(name==QStringLiteral("ResetRobot") &&
-           command.targetPort==kDashboardPort &&
-           command.command.trimmed()=="ResetRobot()")
-            rejectUnroutedLegacy(name,QStringLiteral("stop_already_pending"),motionBlockReason());
-        else
-            rejectUnroutedLegacy(name,QStringLiteral("stop_pending"),motionBlockReason());
-        return;
-    }
     if (isGripperPlaceholderCommand(name)) {
         const ProtocolError error = m_gripper.rejectUnavailableCommand();
-        rejectUnroutedLegacy(name,error.code,error.detail);
+        queueLegacyBytes(QStringLiteral("ERROR|%1|%2;").arg(error.code, error.detail).toUtf8());
         return;
     }
     // Restored the original 8888 -> 30003 ServoP path for the
@@ -530,50 +449,12 @@ void RelayRuntime::routeLegacyCommand(const LegacyCommand& command, qint64 recei
         queueLegacyBytes("ERROR|servop_requires_30003|ServoP must use motion port;");
         return;
     }
-    if (name.compare(QStringLiteral("ServoP"), Qt::CaseInsensitive) == 0 ||
-        name.compare(QStringLiteral("ServoJ"), Qt::CaseInsensitive) == 0) {
-        if (command.targetPort != kMotionPort) {
-            queueLegacyBytes("ERROR|servo_requires_30003|invalid servo port;");
-            return;
-        }
-        m_pendingServo = PendingServo{command.command, receivedNs};
-        return; // One replaceable slot; dispatch after parsing the receive batch.
-    }
-    if (name.compare(QStringLiteral("ResetRobot"), Qt::CaseInsensitive) == 0) {
-        if (command.targetPort != kDashboardPort) return;
-        m_pendingServo.reset();
-        const bool congested = m_motionSocket.bytesToWrite() || m_motionOutput.pendingBytes();
-        m_motionOutput.clear();
-        m_motionActive = false;
-        // Ordinary clutch release must preserve the feedback-visible channel.
-        // Abort only a congested transport; unsent application goals are gone.
-        if (congested) m_motionSocket.abort();
-        ++m_motionStopEpoch;
-        m_lastMotionStopReason = QStringLiteral("operator ResetRobot");
-        m_safetyStopPending = true;
-        m_safetyStopAck = false;
-        m_safetyStopSent = false;
-        publishRelayStatus();
-        // Normal operator stop retains the legacy reply ledger below.
-    }
-    if (motion && (m_pendingServo || m_motionSocket.bytesToWrite() ||
-                   m_motionOutput.pendingBytes())) {
-        tripMotionSafety(QStringLiteral("motion transport congested"));
-        return;
-    }
     QTcpSocket* socket = command.targetPort == kDashboardPort ? &m_dashboardSocket : &m_motionSocket;
     ShortWriteBuffer* output = command.targetPort == kDashboardPort ? &m_dashboardOutput : &m_motionOutput;
     if (socket->state() != QAbstractSocket::ConnectedState) {
-        if (!motion && command.targetPort==kDashboardPort &&
-            name!=QStringLiteral("ResetRobot") &&
-            name!=QStringLiteral("EmergencyStop") &&
-            name!=QStringLiteral("DisableRobot")) {
-            rejectUnroutedLegacy(name,QStringLiteral("robot_port_disconnected"),
-                QStringLiteral("port=%1").arg(command.targetPort));
-        } else {
-            queueLegacyBytes(QStringLiteral("ERROR|robot_port_disconnected|%1;")
-                                 .arg(command.targetPort).toUtf8());
-        }
+        queueLegacyBytes(QStringLiteral("ERROR|robot_port_disconnected|%1;")
+                             .arg(command.targetPort)
+                             .toUtf8());
         return;
     }
     if (!routeToRobot(command.targetPort, command.command, output)) {
@@ -581,14 +462,6 @@ void RelayRuntime::routeLegacyCommand(const LegacyCommand& command, qint64 recei
                              .arg(command.targetPort)
                              .toUtf8());
         return;
-    }
-    if (motion) {
-        m_motionActive = true;
-        m_motionWriteStartedNs = receivedNs;
-    }
-    if (name.compare(QStringLiteral("ResetRobot"), Qt::CaseInsensitive) == 0) {
-        m_safetyStopSent = true;
-        m_safetyStopSentNs = receivedNs;
     }
     if (commandExpectsControllerReply(command.command)) {
         PendingRequest request;
@@ -726,8 +599,7 @@ void RelayRuntime::handleV2Command(const QJsonObject& object, qint64 receivedNs)
         queueV2Object(makeError(requestId, m_v2SessionId, error.code, error.detail));
         return;
     }
-    if (targetPort == kMotionPort || isMotionCommand(name) ||
-        name.compare(QStringLiteral("MoveJog"), Qt::CaseInsensitive) == 0) {
+    if (targetPort == kMotionPort && isMotionCommand(name)) {
         if (object.contains(QStringLiteral("control_generation")) ||
             object.contains(QStringLiteral("action_seq")) || object.contains(QStringLiteral("ttl_ms"))) {
             if (!object.value(QStringLiteral("control_generation")).isString() ||
@@ -763,15 +635,6 @@ void RelayRuntime::handleV2Command(const QJsonObject& object, qint64 receivedNs)
                                     QStringLiteral("v2 motion forwarding is offline-prepared and production-disabled")));
             return;
         }
-    }
-
-    // 8891 is diagnostic only. Do not allow another owner to reset/enable
-    // the robot or bypass the leased 8888 motion/stop path via dashboard.
-    const QStringList readOnly = {"RobotMode", "GetPose", "GetAngle", "GetErrorID", "InverseSolution"};
-    if (!readOnly.contains(name) || (m_safetyStopPending && name == "InverseSolution")) {
-        queueV2Object(makeError(requestId, m_v2SessionId, QStringLiteral("v2_command_not_read_only"),
-                               QStringLiteral("use the leased legacy control channel")));
-        return;
     }
 
     QTcpSocket* socket = targetPort == kDashboardPort ? &m_dashboardSocket : &m_motionSocket;
@@ -857,11 +720,6 @@ void RelayRuntime::handleRobotReplies(int targetPort,
         return;
     }
     for (const QByteArray& reply : result.replies) {
-        if (targetPort == kDashboardPort && m_safetyStopPending && m_safetyStopSent &&
-            isSuccessfulResetReply(reply)) {
-            m_safetyStopAck = true;
-            m_safetyStopAckSeq = m_stateStore.latest().stateSeq;
-        }
         // ServoP is a no-wait online command. Some firmware replies anyway.
         // Ignore benign echoes, but surface controller errors to the 8888
         // control client so it can stop immediately; do not corrupt FIFO
@@ -930,173 +788,6 @@ bool RelayRuntime::routeToRobot(int targetPort,
     }
     drainSocket(socket, writeBuffer);
     return true;
-}
-
-void RelayRuntime::rejectUnroutedLegacy(const QString& name,const QString& code,
-                                       const QString& detail)
-{
-    // Definitely not forwarded. Keep the ERROR prefix for older clients.
-    // The paired client may complete only a matching ordinary operation.
-    if(m_motionActive || m_pendingServo) {
-        tripMotionSafety(QStringLiteral("command rejected during motion: %1 (%2)").arg(name,code));
-        return;
-    }
-    queueLegacyBytes(QStringLiteral("ERROR|command_rejected|command=%1,reason=%2,%3;")
-        .arg(name,code,detail).toUtf8());
-    emit logMessage(QStringLiteral(">> Command rejected before routing: %1 (%2) %3")
-        .arg(name,code,detail));
-}
-
-QString RelayRuntime::motionLeaseProblem() const
-{
-    const qint64 now=steadyNowNs();
-    const auto input=relayStatusInput();
-    const auto& state=input.state;
-    if(!m_legacyClient)return QStringLiteral("8888 client missing");
-    if(m_lastControlHeartbeatNs<=0)return QStringLiteral("control heartbeat missing");
-    if(now-m_lastControlHeartbeatNs>500*1000*1000LL)
-        return QStringLiteral("control heartbeat age=%1 ms").arg((now-m_lastControlHeartbeatNs)/1000000);
-    if(!relayReady(input))
-        return QStringLiteral("robot feedback or ports invalid, age=%1 ms, ports=%2/%3/%4")
-            .arg(stateAgeMs(input),0,'f',0).arg(input.port29999Connected)
-            .arg(input.port30003Connected).arg(input.port30004Connected);
-    if(!state.enableStatus)return QStringLiteral("robot disabled");
-    if(state.errorStatus)return QStringLiteral("robot error");
-    if(state.dragStatus)return QStringLiteral("robot dragging");
-    if(state.jogStatus)return QStringLiteral("robot jogging");
-    if(state.pauseCmdFlag)return QStringLiteral("robot paused");
-    if(state.robotMode!=5 && state.robotMode!=7)
-        return QStringLiteral("robot mode=%1 does not permit motion").arg(state.robotMode);
-    return {};
-}
-
-QString RelayRuntime::motionBlockReason() const
-{
-    if(!m_safetyStopPending)return motionLeaseProblem();
-    const auto s=m_stateStore.latest();
-    double maxTcp=0, maxJoint=0;
-    for(double speed:s.tcpSpeedActual) maxTcp=std::max(maxTcp,std::abs(speed));
-    for(double speed:s.qdActual) maxJoint=std::max(maxJoint,std::abs(speed));
-    return QStringLiteral("stop pending ACK=%1 seq=%2 postACK=%3 mode=%4 running=%5 queued=%6 drag=%7 jog=%8 error=%9")
-        .arg(m_safetyStopAck).arg(s.stateSeq).arg(m_safetyStopAckSeq)
-        .arg(s.robotMode).arg(s.runningStatus).arg(s.runQueuedCmd)
-        .arg(s.dragStatus).arg(s.jogStatus).arg(s.errorStatus)
-        + QStringLiteral(" enabled=%1 paused=%2 age=%3ms maxTCP=%4 maxJoint=%5 cause=%6")
-            .arg(s.enableStatus).arg(s.pauseCmdFlag).arg(stateAgeMs(relayStatusInput()),0,'f',0)
-            .arg(maxTcp,0,'f',3).arg(maxJoint,0,'f',3).arg(m_lastMotionStopReason);
-}
-
-bool RelayRuntime::motionLeaseHealthy() const
-{
-    return motionLeaseProblem().isEmpty();
-}
-
-void RelayRuntime::tripMotionSafety(const QString& reason)
-{
-    m_motionActive = false; // Set first: socket abort emits disconnected synchronously.
-    m_pendingServo.reset();
-    m_motionOutput.clear();
-    m_motionWriteStartedNs = 0;
-    m_lastControlHeartbeatNs = 0;
-    ++m_motionStopEpoch;
-    m_lastMotionStopReason = reason;
-    m_safetyStopPending = true;
-    m_safetyStopSent = false;
-    m_safetyStopAck = false;
-    // Report the first causal error before aborting robot sockets: their
-    // disconnected handlers may themselves enqueue interrupted-query errors.
-    queueLegacyBytes("ERROR|motion_safety_stop|" + reason.toUtf8() + ";");
-    m_motionSocket.abort();
-    // A new dashboard TCP stream prevents old queries/replies from preceding
-    // or acknowledging this independent stop. Never enqueue stop behind work.
-    m_dashboardOutput.clear();
-    m_dashboardSocket.abort();
-    m_dashboardSocket.connectToHost(m_robotIp, m_dashboardPort);
-    if (m_legacyClient) m_legacyClient->disconnectFromHost();
-    emit logMessage(QStringLiteral(">> Motion safety stop: %1; reconnect required.").arg(reason));
-}
-
-void RelayRuntime::sendSafetyStop()
-{
-    if (!m_safetyStopPending || m_safetyStopSent || m_safetyStopAck ||
-        m_dashboardSocket.state() != QAbstractSocket::ConnectedState) return;
-    if (routeToRobot(kDashboardPort, "ResetRobot()", &m_dashboardOutput)) {
-        m_safetyStopSent = true;
-        m_safetyStopSentNs = steadyNowNs();
-    }
-}
-
-void RelayRuntime::scheduleServoDispatch()
-{
-    if (!m_pendingServo || m_servoDispatchScheduled || m_safetyStopPending) return;
-    m_servoDispatchScheduled = true;
-    // Restore arrival-driven online control without synchronous per-command
-    // writes. The 20 ms timer is a watchdog/fallback, not a send-rate clock.
-    // Queuing also leaves the age check effective after an event-loop stall.
-    QTimer::singleShot(0, this, [this] {
-        m_servoDispatchScheduled = false;
-        if (m_pendingServo) serviceMotionSafety();
-    });
-}
-
-void RelayRuntime::serviceMotionSafety()
-{
-    const qint64 now = steadyNowNs();
-    if (m_safetyStopPending) {
-        const auto state = m_stateStore.latest();
-        // Stop completion is not permission to move. In particular an
-        // acknowledged, stationary disabled/alarm robot must be able to
-        // receive an explicit recovery command. The independent motion
-        // lease still requires enabled/no error and an allowed robot mode.
-        const bool stoppedMode =
-            (state.robotMode == 5 && !state.errorStatus) ||
-            (state.robotMode == 4 && !state.enableStatus && !state.errorStatus) ||
-            (state.robotMode == 9 && state.errorStatus);
-        bool idle = state.valid && state.stateSeq > m_safetyStopAckSeq &&
-            state.relayReceiveSteadyNs > 0 && now >= state.relayReceiveSteadyNs &&
-            now - state.relayReceiveSteadyNs <= kStateFreshnessNs &&
-            stoppedMode && !state.runningStatus && !state.runQueuedCmd &&
-            !state.dragStatus && !state.jogStatus && !state.pauseCmdFlag;
-        for (double speed : state.tcpSpeedActual) idle = idle && std::abs(speed) < 0.1;
-        for (double speed : state.qdActual) idle = idle && std::abs(speed) < 0.1;
-        if (m_safetyStopAck && idle) {
-            m_safetyStopPending = false;
-            m_safetyStopSent = false;
-            publishRelayStatus();
-            emit logMessage(QStringLiteral(">> Stop acknowledged and fresh physical idle confirmed. Mode=%1; motion lease: %2")
-                .arg(state.robotMode).arg(motionLeaseHealthy()?QStringLiteral("ready"):motionLeaseProblem()));
-        } else if (!m_safetyStopAck && m_safetyStopSent &&
-                   now - m_safetyStopSentNs > kRobotReplyTimeoutNs) {
-            m_safetyStopSent = false;
-            m_dashboardSocket.abort();
-            m_dashboardSocket.connectToHost(m_robotIp, m_dashboardPort);
-        } else sendSafetyStop();
-        return;
-    }
-    if (m_motionActive && !motionLeaseHealthy()) {
-        tripMotionSafety(QStringLiteral("heartbeat or robot feedback expired: ")+motionLeaseProblem());
-        return;
-    }
-    if (m_motionSocket.bytesToWrite() || m_motionOutput.pendingBytes()) {
-        if (m_motionActive && now - m_motionWriteStartedNs > 100 * 1000 * 1000LL)
-            tripMotionSafety(QStringLiteral("motion write exceeded 100 ms"));
-        return;
-    }
-    if (!m_pendingServo) return;
-    const auto target = *m_pendingServo;
-    m_pendingServo.reset();
-    if (now - target.receivedNs > 100 * 1000 * 1000LL || !motionLeaseHealthy()) {
-        tripMotionSafety(QStringLiteral("servo target expired or lease invalid: target age=%1 ms, %2")
-            .arg((now-target.receivedNs)/1000000).arg(motionLeaseProblem()));
-        return;
-    }
-    m_motionWriteStartedNs = now;
-    m_motionActive = true;
-    if (!routeToRobot(kMotionPort, target.command, &m_motionOutput)) {
-        tripMotionSafety(QStringLiteral("servo write failed"));
-        return;
-    }
-    emit commandRouted(kMotionPort, target.command, double(now - target.receivedNs) / 1.0e6);
 }
 
 void RelayRuntime::drainSocket(QTcpSocket* socket, ShortWriteBuffer* writeBuffer)
@@ -1299,12 +990,6 @@ QJsonObject RelayRuntime::enrichedRelayStatus() const
             {"automatic_retract_enabled",false}};
     }
     status.insert("camera_observation",observation);
-    const auto motionProblem=motionBlockReason();
-    status.insert(QStringLiteral("motion_ready"),motionProblem.isEmpty());
-    status.insert(QStringLiteral("motion_block_reason"),motionProblem);
-    status.insert(QStringLiteral("motion_stop_pending"),m_safetyStopPending);
-    status.insert(QStringLiteral("motion_stop_epoch"),QString::number(m_motionStopEpoch));
-    status.insert(QStringLiteral("motion_last_stop_reason"),m_lastMotionStopReason);
     status.insert(QStringLiteral("camera_last_frame_age_ms"),
                   m_streamDiagnostics.cameraLastCaptureSteadyNs > 0
                       ? static_cast<double>(std::max<qint64>(0, steadyNowNs() -

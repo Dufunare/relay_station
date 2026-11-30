@@ -139,28 +139,6 @@ private:
     void protocolCloseV2(const QString& requestId, const QString& code, const QString& detail);
     void markPortChanged(int port);
     void emitFeedbackErrorLimited(const ProtocolError& error);
-    void scheduleServoDispatch();
-    void serviceMotionSafety();
-    void tripMotionSafety(const QString& reason);
-    void sendSafetyStop();
-    bool motionLeaseHealthy() const;
-    QString motionLeaseProblem() const;
-    QString motionBlockReason() const;
-    void rejectUnroutedLegacy(const QString& name,const QString& code,const QString& detail);
-    struct PendingServo { QByteArray command; qint64 receivedNs; };
-    std::optional<PendingServo> m_pendingServo;
-    bool m_servoDispatchScheduled = false;
-    QTimer m_motionSafetyTimer;
-    qint64 m_lastControlHeartbeatNs = 0;
-    qint64 m_motionWriteStartedNs = 0;
-    bool m_motionActive = false;
-    quint64 m_motionStopEpoch = 0;
-    QString m_lastMotionStopReason;
-    bool m_safetyStopPending = false;
-    bool m_safetyStopSent = false;
-    bool m_safetyStopAck = false;
-    quint64 m_safetyStopAckSeq = 0;
-    qint64 m_safetyStopSentNs = 0;
 
     QTcpServer m_legacyServer;
     QTcpServer m_v2Server;
