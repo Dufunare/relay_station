@@ -9,7 +9,7 @@ $root=Split-Path -Parent $PSScriptRoot
 . (Join-Path $VisualStudioRoot 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation -NoLogo
 $env:QTFRAMEWORK_BYPASS_LICENSE_CHECK='1'
 $env:PATH="$QtRoot\bin;$OpenCvRoot\build\x64\vc16\bin;"+$env:PATH
-$projects=@('tests/camera_observation_tests.pro','scripts/camera_calibrate.pro')
+$projects=@('tests/camera_observation_tests.pro','tests/feature_overlay_tests.pro','scripts/camera_calibrate.pro')
 if($CompileRelay){$projects+='tests/relay_vision_compile.pro'}
 foreach($relative in $projects){
     $name=[IO.Path]::GetFileNameWithoutExtension($relative)
@@ -26,6 +26,8 @@ foreach($relative in $projects){
 $synthetic=Join-Path $root 'x64/Vision/synthetic_calibration'
 & (Join-Path $root 'x64/Vision/camera_observation_tests/release/camera_observation_tests.exe') $synthetic
 if($LASTEXITCODE -ne 0){throw 'Observation tests failed'}
+& (Join-Path $root 'x64/Vision/feature_overlay_tests/release/feature_overlay_tests.exe')
+if($LASTEXITCODE -ne 0){throw 'Feature overlay tests failed'}
 & (Join-Path $root 'x64/Vision/camera_calibrate/release/camera_calibrate.exe') calibrate "$synthetic/*.png" 7 5 20 (Join-Path $synthetic 'synthetic_config.json')
 if($LASTEXITCODE -ne 0){throw 'Synthetic calibration test failed'}
 $syntheticConfig=Get-Content (Join-Path $synthetic 'synthetic_config.json') -Raw | ConvertFrom-Json

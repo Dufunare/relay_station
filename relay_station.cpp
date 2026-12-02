@@ -602,7 +602,11 @@ void RelayStation::onUdpCommandReadyRead()
             senderIp = QHostAddress(senderIp.toIPv4Address());
         }
         const QString command = QString::fromUtf8(datagram).trimmed();
-        if (command == QStringLiteral("VIDEO_START")) {
+        if (command == QStringLiteral("VIDEO_START") ||
+            command == QStringLiteral("VIDEO_START_PLAIN")) {
+            // Legacy VIDEO_START keeps the original annotated stream. The
+            // plain variant persists across the client's heartbeat packets.
+            const bool overlay=command==QStringLiteral("VIDEO_START");
             const bool subscriberChanged = m_videoTargetIp != senderIp || m_videoTargetPort != senderPort;
             if (subscriberChanged && m_videoThread) {
                 m_videoThread->stopStreaming();
@@ -617,6 +621,7 @@ void RelayStation::onUdpCommandReadyRead()
             m_videoTargetPort = senderPort;
             m_streamDiagnostics.videoSubscribed = true;
             ensureVideoThread();
+            m_videoThread->setFeatureOverlayEnabled(overlay);
             m_videoThread->startStreaming();
             m_videoHeartbeatTimer->start(5000);
             syncStreamDiagnostics();

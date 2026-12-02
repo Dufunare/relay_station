@@ -101,6 +101,7 @@ public:
     void offerRobotState(const relay::RobotStateSnapshot& state) {
         if(m_running)m_poseHistory.append(state);
     }
+    void setFeatureOverlayEnabled(bool enabled) { m_featureOverlayEnabled.store(enabled); }
     void offerFrame(const cv::Mat& frame, quint64 frameSeq, qint64 captureSteadyNs,
                     qint64 captureEndSteadyNs)
     {
@@ -159,7 +160,8 @@ protected:
                     depth.invalidateLastMeasurement();
                     observation={};observation.reason="frame_too_old";
                 }
-                if(observation.valid) {
+                const bool featureOverlay=m_featureOverlayEnabled.load();
+                if(featureOverlay && observation.valid) {
                     for(const auto& point:observation.supportedPoints)
                         cv::circle(annotated,cv::Point(cvRound(point.x),cvRound(point.y)),5,
                                    cv::Scalar(255,200,40),2,cv::LINE_AA);
@@ -175,8 +177,9 @@ protected:
                 cv::GaussianBlur(gray, blurred, cv::Size(5, 5), 1.2);
 
                 std::vector<cv::Point2f> corners;
-                cv::goodFeaturesToTrack(blurred, corners, 80, 0.015, 10.0,
-                                        cv::noArray(), 3, false, 0.04);
+                if(featureOverlay)
+                    cv::goodFeaturesToTrack(blurred, corners, 80, 0.015, 10.0,
+                                            cv::noArray(), 3, false, 0.04);
 
                 const double lowerCanny = std::max(30.0, brightness * 0.55);
                 const double upperCanny = std::min(220.0, std::max(80.0, brightness * 1.45));
@@ -184,7 +187,8 @@ protected:
                 cv::Canny(blurred, edges, lowerCanny, upperCanny, 3, true);
 
                 std::vector<cv::Vec4i> lines;
-                cv::HoughLinesP(edges, lines, 1.0, CV_PI / 180.0, 45, 40.0, 12.0);
+                if(featureOverlay)
+                    cv::HoughLinesP(edges, lines, 1.0, CV_PI / 180.0, 45, 40.0, 12.0);
                 std::sort(lines.begin(), lines.end(), [](const cv::Vec4i& lhs, const cv::Vec4i& rhs) {
                     return std::hypot(static_cast<double>(lhs[2] - lhs[0]),
                                       static_cast<double>(lhs[3] - lhs[1])) >
@@ -250,9 +254,12 @@ protected:
                 putMetric(cv::format("Frame: %llu   FPS: %.1f",
                                      static_cast<unsigned long long>(input.frameSeq), smoothedFps), 0,
                           cv::Scalar(80, 220, 255));
-                putMetric(cv::format("Corners: %d   Main lines: %d",
-                                     static_cast<int>(corners.size()), static_cast<int>(lines.size())), 1);
-                putMetric(cv::format("Dominant direction: %.1f deg", dominantDegrees), 2);
+                putMetric(featureOverlay
+                    ? cv::format("Corners: %d   Main lines: %d",
+                                 static_cast<int>(corners.size()), static_cast<int>(lines.size()))
+                    : "Corners / lines overlay: OFF", 1);
+                if(featureOverlay)
+                    putMetric(cv::format("Dominant direction: %.1f deg", dominantDegrees), 2);
                 putMetric(cv::format("Brightness: %.1f   Contrast: %.1f", brightness, contrast), 3);
                 putMetric(cv::format("Sharpness: %.0f   Edges: %.1f%%", sharpness, edgePercent), 4);
                 putMetric(cv::format("Resolution: %d x %d", annotated.cols, annotated.rows), 5);
@@ -327,6 +334,7 @@ private:
     };
 
     std::atomic<bool> m_running{false};
+    std::atomic<bool> m_featureOverlayEnabled{true};
     QMutex m_inputMutex;
     QWaitCondition m_inputReady;
     std::optional<RawCameraFrame> m_pendingFrame;
@@ -366,6 +374,7 @@ public:
     }
 
     void offerRobotState(const relay::RobotStateSnapshot& state) {m_processor.offerRobotState(state);}
+    void setFeatureOverlayEnabled(bool enabled) {m_processor.setFeatureOverlayEnabled(enabled);}
     std::optional<relay::EncodedCameraFrame> takeLatestFrame() { return m_processor.takeLatestFrame(); }
     quint64 captureFailures() const { return m_captureFailures.load(); }
     quint64 encodeFailures() const
